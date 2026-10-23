@@ -49,9 +49,18 @@ class PlannerAgent:
         if history:
             rewritten_question = rewrite_followup(question, history, self.rewriter_llm)
 
+        # Load dataset_profile, dataset_classification, and data_sample from Redis / memory
+        profile, classification, sample = self._load_cached_metadata()
+
         # Overview shortcut
         if self._is_overview_question(rewritten_question):
             overview = self.duckdb_tool.dataset_overview()
+            if profile:
+                overview["profile"] = profile
+            if classification:
+                overview["classification"] = classification
+            if sample and not overview.get("sample"):
+                overview["sample"] = sample
             tables = self.duckdb_tool.list_user_tables()
             table = tables[0] if tables else "uploaded_table"
             return {
@@ -71,35 +80,6 @@ class PlannerAgent:
         user_tables = self.duckdb_tool.list_user_tables()
         all_columns = self.duckdb_tool.get_all_column_names()
         today_str = date.today().isoformat()
-
-        # Load dataset_profile, dataset_classification, and data_sample from Redis / memory
-        profile = None
-        classification = None
-        sample = None
-
-        try:
-            import redis
-            redis_host = os.getenv("REDIS_HOST", "localhost")
-            redis_port = int(os.getenv("REDIS_PORT", 6379))
-            r = redis.Redis(host=redis_host, port=redis_port, db=0, socket_connect_timeout=2)
-            p_str = r.get("dataset_profile")
-            c_str = r.get("dataset_classification")
-            s_str = r.get("data_sample")
-
-            if p_str:
-                profile = json.loads(p_str)
-            if c_str:
-                classification = json.loads(c_str)
-            if s_str:
-                sample = json.loads(s_str)
-        except Exception as exc:
-            LOGGER.info("Redis lookup in Planner: %s", exc)
-
-        if not profile or not classification:
-            from app.analysis.pipeline import MEMORY_CACHE
-            profile = MEMORY_CACHE.get("dataset_profile")
-            classification = MEMORY_CACHE.get("dataset_classification")
-            sample = MEMORY_CACHE.get("data_sample")
 
         if not profile or not classification:
             return {
@@ -262,37 +242,81 @@ When answering questions:
         }
 
     @staticmethod
+    def _load_cached_metadata() -> tuple[dict[str, Any] | None, dict[str, Any] | None, list[dict[str, Any]] | None]:
+        """Load dataset profile, classification, and sample from Redis or memory cache."""
+        profile, classification, sample = None, None, None
+        try:
+            import redis
+            redis_host = os.getenv("REDIS_HOST", "localhost")
+            redis_port = int(os.getenv("REDIS_PORT", 6379))
+            r = redis.Redis(host=redis_host, port=redis_port, db=0, socket_connect_timeout=2)
+            p_str = r.get("dataset_profile")
+            c_str = r.get("dataset_classification")
+            s_str = r.get("data_sample")
+            if p_str:
+                profile = json.loads(p_str)
+            if c_str:
+                classification = json.loads(c_str)
+            if s_str:
+                sample = json.loads(s_str)
+        except Exception as exc:
+            LOGGER.info("Redis lookup in Planner: %s", exc)
+
+        if not profile or not classification:
+            from app.analysis.pipeline import MEMORY_CACHE
+            profile = profile or MEMORY_CACHE.get("dataset_profile")
+            classification = classification or MEMORY_CACHE.get("dataset_classification")
+            sample = sample or MEMORY_CACHE.get("data_sample")
+
+        return profile, classification, sample
+
+    @staticmethod
     def _is_overview_question(question: str) -> bool:
         """Route broad walkthrough and dataset identification requests without complex SQL queries."""
-        normalized = question.casefold().strip()
-        markers = (
-            "walk me through",
-            "give me an overview",
+        cleaned = re.sub(r"[^\w\s]", " ", question.casefold()).strip()
+        cleaned = re.sub(r"\s+", " ", cleaned)
+        cleaned = re.sub(r"\bwhat\s*s\b", "what is", cleaned)
+
+        # Direct phrase triggers
+        exact_matches = {
+            "overview",
             "dataset overview",
-            "describe the dataset",
-            "explain this dataset",
-            "explain the dataset",
-            "tell me about this dataset",
-            "tell me about this data",
-            "what is in this dataset",
-            "what is in the dataset",
-            "summarize the dataset",
-            "explore this dataset",
-            "what is this dataset",
-            "what dataset is this",
-            "what is this data",
-            "what data is this",
-            "what is this dataset about",
-            "what is this data about",
-            "what is the dataset about",
-            "what is the data about",
-            "what data did i upload",
-            "what did i upload",
-            "what data do we have",
-            "about this dataset",
-            "about the dataset",
-            "overview of dataset",
-            "overview of the data",
-            "describe dataset",
+            "data overview",
+            "summary",
+            "dataset summary",
+            "data summary",
+            "report",
+            "dataset report",
+            "data report",
+            "generate report",
+            "download report",
+            "view report",
+            "show report",
+        }
+        if cleaned in exact_matches:
+            return True
+
+        patterns = (
+            # "Show me the report", "Download report", "Generate report"
+            r"\b(show|give|download|generate|view|get|create)\s+(me\s+)?(the\s+|a\s+)?(dataset\s+|full\s+)?report\b",
+            # "What is this dataset about", "What does the data contain", "What is in this table"
+            r"\b(what\s+is|what\s+does)\s+(this|the|our|my|uploaded)?\s*(dataset|data|table|file)\s*(about|contain|have|represent)?\b",
+            # "What is in this dataset", "What's in the data"
+            r"\bwhat\s+is\s+in\s+(this|the|our|my|uploaded)?\s*(dataset|data|table|file)\b",
+            # "Give me an overview", "Give me a comprehensive overview of the dataset", "Provide a summary"
+            r"\b(give|show|provide|display)\s+(me\s+)?(a\s+|an\s+)?([a-z]+\s+)?(overview|summary|walkthrough|breakdown|tour)\b",
+            # "Overview of the dataset", "Summary of uploaded data"
+            r"\b(overview|summary|walkthrough|breakdown)\s+of\s+(this|the|our|my|uploaded)?\s*(dataset|data|table|file)\b",
+            # "Describe the dataset", "Explain this data", "Tell me about the uploaded data", "Walk me through"
+            r"\b(describe|explain|summarize|tell\s+me\s+about|walk\s+me\s+through|explore)\s+(this|the|our|my|uploaded)?\s*(dataset|data|table|file)\b",
+            # "What domain does this dataset belong to", "What kind/type of data is this"
+            r"\bwhat\s+(domain|kind|type)\s+(does|of)\s+.*\b(dataset|data)\b",
+            # "What columns, data types, and metrics are present"
+            r"\bwhat\s+columns\b.*(present|available|exist|are\s+there)\b",
+            # "Summarize the main purpose and key characteristics of the uploaded data"
+            r"\bsummarize\s+.*(purpose|characteristics).*(data|dataset)\b",
+            # "What did I upload", "What data is loaded", "What data do we have"
+            r"\bwhat\s+data\s+(did\s+i\s+upload|is\s+uploaded|was\s+uploaded|is\s+loaded|do\s+we\s+have)\b",
+            r"\bwhat\s+(did\s+i\s+upload|do\s+we\s+have\s+here|am\s+i\s+looking\s+at|are\s+we\s+looking\s+at)\b",
         )
-        return any(marker in normalized for marker in markers)
+        return any(re.search(pat, cleaned) is not None for pat in patterns)

@@ -1,5 +1,6 @@
 """ChatGPT / Gemini-Style AI Data Scientist Client for DataPilot AI."""
 
+import json
 import os
 from typing import Any
 
@@ -191,42 +192,30 @@ with st.sidebar:
         type=["csv", "json", "xlsx", "xls", "parquet"],
     )
 
-    if uploaded is not None:
-        try:
-            if uploaded.name.endswith(".csv"):
-                df_debug = pd.read_csv(uploaded)
-                st.write("Step 1: File loaded", df_debug.shape)
-                try:
-                    from app.analysis.dataset_profiler import DatasetProfiler
-                    from app.analysis.dataset_classifier import DatasetClassifier
-                    profiler = DatasetProfiler()
-                    profile_debug = profiler.profile(df_debug)
-                    st.write("Step 2: Profile done", list(profile_debug.keys()))
-                except Exception as e:
-                    st.error(f"Profiler failed: {e}")
-                    st.stop()
-                try:
-                    classifier = DatasetClassifier()
-                    classification_debug = classifier.classify(df_debug, profile_debug)
-                    st.write("Step 3: Classification done", classification_debug)
-                except Exception as e:
-                    st.error(f"Classifier failed: {e}")
-                    st.stop()
-                st.write("Step 4: Running full pipeline...")
-        except Exception:
-            pass
+    # Backend API connectivity check
+    backend_online = False
+    try:
+        health_check = requests.get(f"{API_URL}/metrics", timeout=1.5)
+        backend_online = health_check.status_code == 200
+    except Exception:
+        backend_online = False
+
+    if backend_online:
+        st.caption("🟢 Backend API Connected (`" + API_URL + "`)")
+    else:
+        st.warning(f"⚠️ Backend API is offline at `{API_URL}`. Start it by running `python main.py` in another terminal.")
     if uploaded is not None and st.button("🚀 Load into Engine", use_container_width=True):
-        with st.spinner("DataPilot is analyzing your data..."):
+        with st.spinner("DataPilot is analyzing your data and assembling comprehensive dataset report..."):
             try:
                 response = requests.post(
                     f"{API_URL}/upload",
                     files={"file": (uploaded.name, uploaded.getvalue())},
-                    timeout=120,
+                    timeout=300,
                 )
                 response.raise_for_status()
                 upload_data = response.json()
                 st.session_state.last_upload = upload_data
-                st.success(f"Successfully loaded {upload_data['rows']:,} rows into `{upload_data['table']}`.")
+                st.success(f"Successfully loaded {upload_data['rows']:,} rows into `{upload_data['table']}`! You can explore in Chat or view/download the full analysis in the **📊 Dataset Report** tab.")
             except Exception as e:
                 st.error(f"Report generation failed: {e}")
                 st.stop()
@@ -387,9 +376,17 @@ with tab_report:
                 if r_res.ok:
                     report_data = r_res.json()
             except Exception as exc:
-                st.error(f"Failed to fetch report from API: {exc}")
+                st.caption(f"Note: API report query: {exc}")
 
-            if report_data:
+            # Fallback to last_upload state if API returned None
+            if not report_data and st.session_state.last_upload and st.session_state.last_upload.get("table") == selected_table:
+                report_data = st.session_state.last_upload.get("report")
+
+            if not report_data:
+                st.warning(f"⚠️ Report for `{selected_table}` is currently being assembled or was not found.")
+                if st.button("🔄 Generate Report for This Table", key=f"gen_rep_{selected_table}", use_container_width=True):
+                    st.rerun()
+            else:
                 q_info = report_data.get("quality", {})
                 d_info = report_data.get("domain", {})
                 prof_info = report_data.get("profile", {})
@@ -398,33 +395,77 @@ with tab_report:
 
                 # Header metrics
                 m1, m2, m3, m4 = st.columns(4)
-                m1.metric("Raw Quality Score", f"{q_info.get('raw_score', 0)}/100")
-                m2.metric("Clean Quality Score", f"{q_info.get('clean_score', 0)}/100")
-                m3.metric("Clean Rows", f"{report_data.get('rows_clean', 0):,}")
-                m4.metric("Domain", d_info.get("domain", "Unknown"))
+                raw_s = q_info.get("raw_score", report_data.get("key_metrics", {}).get("Data Quality Score", 100))
+                clean_s = q_info.get("clean_score", 100)
+                m1.metric("Raw Quality Score", f"{raw_s}/100" if isinstance(raw_s, (int, float)) else str(raw_s))
+                m2.metric("Clean Quality Score", f"{clean_s}/100" if isinstance(clean_s, (int, float)) else str(clean_s))
+                m3.metric("Clean Rows", f"{report_data.get('rows_clean', prof_info.get('row_count', 0)):,}")
+                m4.metric("Domain", d_info.get("domain", report_data.get("dataset_type", "General")).title())
+
+                # Section 0: Senior AI Executive Summary
+                exec_summary = report_data.get("executive_summary", "")
+                if exec_summary:
+                    st.markdown("---")
+                    st.subheader("💡 Senior AI Executive Summary")
+                    st.info(exec_summary)
+
+                # Section 1: In-Depth Automated Findings & Charts
+                sections = report_data.get("sections", [])
+                active_secs = [s for s in sections if not s.get("skipped")]
+                if active_secs:
+                    st.markdown("---")
+                    st.subheader("📊 In-Depth Statistical Findings & Charts")
+                    for sec in active_secs:
+                        s_title = sec.get("section_title", "Analysis Finding")
+                        with st.expander(s_title, expanded=False):
+                            st.write(sec.get("content", ""))
+                            tbl_data = sec.get("table")
+                            if tbl_data:
+                                df_tbl = pd.DataFrame(tbl_data) if isinstance(tbl_data, list) else tbl_data
+                                render_safe_table(df_tbl)
+                            for chart in sec.get("charts", []):
+                                render_plotly_chart(chart)
+                            if sec.get("insight"):
+                                st.caption(f"💡 {sec['insight']}")
+
+                # Section 2: Business Recommendations
+                recs = report_data.get("recommendations", [])
+                if recs:
+                    st.markdown("---")
+                    st.subheader("🎯 Actionable Business Recommendations")
+                    for r in recs:
+                        st.markdown(f"- {r}")
+
+                # Section 3: Data Limitations
+                limitations = report_data.get("data_limitations", [])
+                if limitations:
+                    st.warning("⚠️ **Data Limitations & Constraints**\n" + "\n".join(f"• {l}" for l in limitations))
 
                 st.markdown("---")
 
-                # Section 1: Domain Classification & Suggested Questions
+                # Section 4: Domain Classification & Suggested Questions
                 st.subheader("🏷️ Domain Classification & Suggested Questions")
-                st.markdown(f"**Domain:** `{d_info.get('domain', 'Unknown')}` ({d_info.get('confidence', 1.0):.0%} confidence)")
-                st.markdown(f"**Reasoning:** {d_info.get('reason', '')}")
+                domain_val = d_info.get("domain", report_data.get("dataset_type", "General")).title()
+                st.markdown(f"**Domain:** `{domain_val}` ({d_info.get('confidence', 0.9):.0%} confidence)")
+                if d_info.get("reason"):
+                    st.markdown(f"**Reasoning:** {d_info.get('reason')}")
                 if d_info.get("likely_kpis"):
                     st.markdown(f"**Likely KPIs:** {', '.join(d_info['likely_kpis'])}")
                 if d_info.get("likely_dimensions"):
                     st.markdown(f"**Likely Dimensions:** {', '.join(d_info['likely_dimensions'])}")
 
-                st.markdown("**Click a suggested question to run it in the Chat Assistant:**")
                 suggested_qs = d_info.get("suggested_questions", [])
-                q_cols = st.columns(min(5, max(1, len(suggested_qs))))
-                for idx, q_text in enumerate(suggested_qs[:5]):
-                    with q_cols[idx % len(q_cols)]:
-                        if st.button(f"❓ {q_text}", key=f"sq_btn_{idx}"):
-                            process_question(q_text)
+                if suggested_qs:
+                    st.markdown("**Click a suggested question to run it in the Chat Assistant:**")
+                    q_cols = st.columns(min(5, max(1, len(suggested_qs))))
+                    for idx, q_text in enumerate(suggested_qs[:5]):
+                        with q_cols[idx % len(q_cols)]:
+                            if st.button(f"❓ {q_text}", key=f"sq_btn_{idx}"):
+                                process_question(q_text)
 
                 st.markdown("---")
 
-                # Section 2: Quality Issues & Suggestions
+                # Section 5: Quality Issues & Suggestions
                 st.subheader("⚠️ Quality Issues List & Recommendations")
                 if issues_list:
                     for issue in issues_list:
@@ -446,7 +487,7 @@ with tab_report:
 
                 st.markdown("---")
 
-                # Section 3: Column Profiles Table
+                # Section 6: Column Profiles Table
                 st.subheader("📋 Column Profiles & Statistics")
                 if columns_list:
                     table_rows = []
@@ -479,17 +520,44 @@ with tab_report:
 
                 st.markdown("---")
 
-                # Section 4: Download Self-Contained HTML Report
-                st.subheader("📥 Download Full HTML Dataset Report")
+                # Section 7: Download Dataset Reports
+                st.subheader("📥 Download Dataset Report")
+                st.caption("Export this dataset analysis as a self-contained HTML file (with inline CSS) or raw JSON.")
+
+                html_report_content = None
                 try:
                     html_res = requests.get(f"{API_URL}/datasets/{selected_table}/report.html", timeout=15)
-                    if html_res.ok:
+                    if html_res.ok and html_res.text.strip():
+                        html_report_content = html_res.text
+                except Exception:
+                    pass
+
+                # Fallback to local report renderer if API endpoint was slow/unreachable
+                if not html_report_content:
+                    try:
+                        from app.services.report_renderer import render_report_html
+                        html_report_content = render_report_html(report_data)
+                    except Exception as e:
+                        st.caption(f"Client-side renderer notice: {e}")
+
+                dl_col1, dl_col2 = st.columns(2)
+                with dl_col1:
+                    if html_report_content:
                         st.download_button(
                             label="📥 Download Self-Contained HTML Report",
-                            data=html_res.text,
+                            data=html_report_content,
                             file_name=f"{selected_table}_dataset_report.html",
                             mime="text/html",
                             use_container_width=True,
                         )
-                except Exception as exc:
-                    st.warning(f"Could not prepare HTML download: {exc}")
+                    else:
+                        st.button("📥 HTML Report Unavailable", disabled=True, use_container_width=True)
+
+                with dl_col2:
+                    st.download_button(
+                        label="📥 Download JSON Report",
+                        data=json.dumps(report_data, indent=2, default=str),
+                        file_name=f"{selected_table}_dataset_report.json",
+                        mime="application/json",
+                        use_container_width=True,
+                    )

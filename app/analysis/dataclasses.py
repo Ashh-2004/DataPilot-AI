@@ -42,6 +42,24 @@ class AnalysisResult:
     skip_reason: str | None = None
 
 
+def _df_to_serializable_records(df: pd.DataFrame | None) -> list[dict[str, Any]] | None:
+    if df is None:
+        return None
+    records = df.astype(object).where(pd.notna(df), None).to_dict(orient="records")
+    for row in records:
+        for k, v in row.items():
+            if isinstance(v, (pd.Timestamp, pd.Timedelta)):
+                row[k] = v.isoformat() if hasattr(v, "isoformat") else str(v)
+            elif hasattr(v, "isoformat") and callable(getattr(v, "isoformat")):
+                row[k] = v.isoformat()
+            elif hasattr(v, "item") and callable(getattr(v, "item")):
+                try:
+                    row[k] = v.item()
+                except Exception:
+                    pass
+    return records
+
+
 @dataclass
 class Report:
     """Final assembled executive dataset report."""
@@ -56,6 +74,8 @@ class Report:
     data_limitations: list[str]
     charts: list[ChartSpec]
     generated_at: datetime = field(default_factory=datetime.now)
+    profile: dict[str, Any] = field(default_factory=dict)
+    classification: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         """Convert Report to JSON-serializable dictionary."""
@@ -69,7 +89,7 @@ class Report:
                 {
                     "section_title": s.section_title,
                     "content": s.content,
-                    "table": s.table.to_dict(orient="records") if s.table is not None else None,
+                    "table": _df_to_serializable_records(s.table),
                     "insight": s.insight,
                     "skipped": s.skipped,
                     "skip_reason": s.skip_reason,
@@ -85,9 +105,12 @@ class Report:
                     "x": c.x,
                     "y": c.y,
                     "color": c.color,
-                    "data": c.data.to_dict(orient="records") if isinstance(c.data, pd.DataFrame) else [],
+                    "data": _df_to_serializable_records(c.data) if isinstance(c.data, pd.DataFrame) else [],
                 }
                 for c in self.charts
             ],
+            "profile": self.profile,
+            "classification": self.classification,
             "generated_at": self.generated_at.isoformat(),
         }
+

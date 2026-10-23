@@ -19,3 +19,8 @@ wheels/
 *.pptx
 ~$*
 
+# Logs
+logs/
+*.log
+
+

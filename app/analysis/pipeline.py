@@ -59,8 +59,9 @@ class AutoAnalysisPipeline:
             }
 
         logger.debug("Step 4: Persisting profile, classification, and sample to Redis...")
-        sample_dict = df_clean.head(5).to_dict(orient="records")
-        sample_json = df_clean.head(5).to_json()
+        from app.mcp.duckdb_tool import frame_to_serializable_records
+        sample_dict = frame_to_serializable_records(df_clean.head(5))
+        sample_json = json.dumps(sample_dict)
 
         # Update in-memory fallback
         MEMORY_CACHE["dataset_profile"] = profile

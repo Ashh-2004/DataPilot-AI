@@ -16,8 +16,10 @@ class DatasetClassifier:
     """Classifies dataset into domain categories (subscription, sales, hr, finance, healthcare, etc.) and infers semantic roles."""
 
     def __init__(self, model: str | None = None, base_url: str | None = None) -> None:
-        self.model = model or os.getenv("OLLAMA_MODEL", "llama3.2")
+        raw_model = model or os.getenv("OLLAMA_MODEL", "llama3.2")
         self.base_url = base_url or os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
+        from app.api.main import resolve_ollama_model
+        self.model = resolve_ollama_model(raw_model, self.base_url)
 
     def _fallback_classify(self, df: pd.DataFrame, profile: dict[str, Any]) -> dict[str, Any]:
         """Heuristic rule-based classification fallback when LLM is unreachable or returns low confidence."""

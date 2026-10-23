@@ -294,12 +294,13 @@ def outlier_detection(
     flagged_count = int(flagged_mask.sum())
     flagged_pct = round((flagged_count / len(df)) * 100.0, 1)
 
-    top_drivers = ", ".join(num_cols[:2])
-    # SHAP explanations attempt
+    # SHAP explanations attempt on representative sample for high performance
     try:
         import shap
-        explainer = shap.Explainer(iso, num_df)
-        shap_vals = explainer(num_df)
+        sample_size = min(100, len(num_df))
+        sample_df = num_df.sample(n=sample_size, random_state=42) if len(num_df) > sample_size else num_df
+        explainer = shap.Explainer(iso, sample_df)
+        shap_vals = explainer(sample_df)
         mean_abs_shap = np.abs(shap_vals.values).mean(axis=0)
         top_idx = np.argsort(mean_abs_shap)[::-1]
         top_drivers = ", ".join([num_cols[i] for i in top_idx[:2]])
@@ -410,7 +411,7 @@ def time_trend_analysis(
         )
 
     t_df = df.copy()
-    t_df[date_col] = pd.to_datetime(t_df[date_col], errors="coerce")
+    t_df[date_col] = pd.to_datetime(t_df[date_col], errors="coerce", format="mixed")
     t_df = t_df.dropna(subset=[date_col]).sort_values(date_col)
 
     if t_df.empty:
@@ -509,16 +510,17 @@ def group_comparison(
         .sort_values(by=agg_func if agg_func in aggs else "mean", ascending=False)
         .head(10)
     )
+    title_group_col = str(group_col).title()
     agg_df.columns = [str(c).title() for c in agg_df.columns]
 
-    best_group = agg_df.iloc[0][group_col]
-    worst_group = agg_df.iloc[-1][group_col]
+    best_group = agg_df.iloc[0][title_group_col] if title_group_col in agg_df.columns else agg_df.iloc[0, 0]
+    worst_group = agg_df.iloc[-1][title_group_col] if title_group_col in agg_df.columns else agg_df.iloc[-1, 0]
 
     charts = [
         ChartSpec(
             chart_type="bar",
             title=f"Mean {metric_col} by {group_col}",
-            x=group_col,
+            x=title_group_col if title_group_col in agg_df.columns else agg_df.columns[0],
             y="Mean",
             data=agg_df,
         )
@@ -633,7 +635,7 @@ def cohort_retention(
         )
 
     c_df = df.dropna(subset=[date_col]).copy()
-    c_df[date_col] = pd.to_datetime(c_df[date_col], errors="coerce")
+    c_df[date_col] = pd.to_datetime(c_df[date_col], errors="coerce", format="mixed")
     c_df = c_df.dropna(subset=[date_col])
 
     if c_df.empty:
@@ -718,13 +720,65 @@ def entity_aggregation(
 
 
 def domain_subscription_kpis(df: pd.DataFrame, profile: dict, classification: dict) -> AnalysisResult:
-    from app.analysis.analyzers.subscription import SubscriptionAnalyzer
-    return SubscriptionAnalyzer().analyze(df, profile, classification).sections[0]
+    num_cols = profile.get("numeric_cols", [])
+    cat_cols = profile.get("categorical_cols", [])
+    mrr_col = next((c for c in num_cols if "mrr" in c.lower() or "rev" in c.lower() or "amount" in c.lower() or "price" in c.lower()), num_cols[0] if num_cols else None)
+    status_col = classification.get("status_column") or next((c for c in cat_cols if "status" in c.lower() or "churn" in c.lower() or "plan" in c.lower()), cat_cols[0] if cat_cols else None)
+
+    total_mrr = float(df[mrr_col].sum()) if mrr_col and mrr_col in df.columns else 0.0
+    avg_mrr = float(df[mrr_col].mean()) if mrr_col and mrr_col in df.columns else 0.0
+
+    if status_col and status_col in df.columns:
+        status_df = df[status_col].value_counts().reset_index()
+        status_df.columns = [status_col, "Subscriber Count"]
+    else:
+        status_df = pd.DataFrame()
+
+    insight_parts = []
+    if mrr_col:
+        insight_parts.append(f"Total recurring revenue is ${total_mrr:,.2f} with average ${avg_mrr:,.2f} per record.")
+    if not status_df.empty:
+        top_status = status_df.iloc[0][status_col]
+        insight_parts.append(f"Primary status tier is '{top_status}' with {status_df.iloc[0]['Subscriber Count']:,} records.")
+
+    return AnalysisResult(
+        section_title="Subscription & Recurring Revenue Metrics",
+        content="Evaluation of monthly recurring revenue (MRR), subscription statuses, and customer plan retention.",
+        table=status_df.head(10) if not status_df.empty else None,
+        insight=" ".join(insight_parts) if insight_parts else "Subscription metrics evaluated.",
+    )
 
 
 def domain_sales_kpis(df: pd.DataFrame, profile: dict, classification: dict) -> AnalysisResult:
-    from app.analysis.analyzers.sales import SalesAnalyzer
-    return SalesAnalyzer().analyze(df, profile, classification).sections[0]
+    num_cols = profile.get("numeric_cols", [])
+    cat_cols = profile.get("categorical_cols", [])
+    rev_col = next((c for c in num_cols if any(k in c.lower() for k in ["revenue", "sales", "total", "amount", "price"])), num_cols[0] if num_cols else None)
+    prod_col = next((c for c in cat_cols if any(k in c.lower() for k in ["product", "item", "sku", "category", "service"])), cat_cols[0] if cat_cols else None)
+
+    total_rev = float(df[rev_col].sum()) if rev_col and rev_col in df.columns else 0.0
+    avg_order = float(df[rev_col].mean()) if rev_col and rev_col in df.columns else 0.0
+
+    top_products_df = pd.DataFrame()
+    if prod_col and rev_col and prod_col in df.columns and rev_col in df.columns:
+        top_products_df = df.groupby(prod_col)[rev_col].sum().reset_index().sort_values(by=rev_col, ascending=False).head(10)
+        top_products_df.columns = [prod_col, f"Total {rev_col}"]
+    elif prod_col and prod_col in df.columns:
+        top_products_df = df[prod_col].value_counts().reset_index().head(10)
+        top_products_df.columns = [prod_col, "Order Count"]
+
+    insight_parts = []
+    if rev_col:
+        insight_parts.append(f"Total cumulative sales revenue is ${total_rev:,.2f} with an average transaction value of ${avg_order:,.2f}.")
+    if not top_products_df.empty and prod_col:
+        top_item = top_products_df.iloc[0][prod_col]
+        insight_parts.append(f"Top performing segment is '{top_item}'.")
+
+    return AnalysisResult(
+        section_title="Sales & Commercial KPIs",
+        content="Commercial revenue concentration, average transaction values, and top selling segments.",
+        table=top_products_df if not top_products_df.empty else None,
+        insight=" ".join(insight_parts) if insight_parts else "Sales metrics analyzed.",
+    )
 
 
 def domain_hr_kpis(df: pd.DataFrame, profile: dict, classification: dict) -> AnalysisResult:

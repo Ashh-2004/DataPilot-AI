@@ -12,10 +12,12 @@ from typing import Any
 LOGGER = logging.getLogger(__name__)
 
 import duckdb
+import pandas as pd
 import requests
 from dotenv import load_dotenv
 from fastapi import FastAPI, File, HTTPException, UploadFile
-from fastapi.responses import HTMLResponse, PlainTextResponse
+from fastapi.encoders import jsonable_encoder
+from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
 from langgraph.graph import END, START, StateGraph
 from neo4j.exceptions import Neo4jError
 from prometheus_client import CONTENT_TYPE_LATEST, Counter, Histogram, generate_latest
@@ -44,12 +46,34 @@ class QueryRequest(BaseModel):
     history: list[dict[str, str]] = Field(default_factory=list)
 
 
+def resolve_ollama_model(requested_model: str, base_url: str = "http://localhost:11434") -> str:
+    """Resolve model aliases like 'qwen' -> 'qwen2.5:7b', 'llama' -> 'llama3.2', etc."""
+    try:
+        resp = requests.get(f"{base_url}/api/tags", timeout=2)
+        if resp.ok:
+            available = [m.get("name", "") for m in resp.json().get("models", [])]
+            if requested_model in available:
+                return requested_model
+            if f"{requested_model}:latest" in available:
+                return f"{requested_model}:latest"
+            for name in available:
+                if requested_model.lower() in name.lower() or name.lower().startswith(requested_model.lower()):
+                    LOGGER.info("Resolved requested model '%s' to installed Ollama model '%s'", requested_model, name)
+                    return name
+    except Exception as exc:
+        LOGGER.warning("Could not query Ollama tags for model resolution: %s", exc)
+    return requested_model
+
+
 class DataPilotApp:
     """Application dependencies and compiled LangGraph pipeline."""
 
     def __init__(self) -> None:
-        model = os.getenv("OLLAMA_MODEL", "llama3.2")
+        model_req = os.getenv("OLLAMA_MODEL", "llama3.2")
         base_url = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
+        model = resolve_ollama_model(model_req, base_url)
+        LOGGER.info("DataPilotApp initialized with model: %s (requested: %s)", model, model_req)
+
         duckdb_tool = DuckDBTool(os.getenv("DUCKDB_PATH", "./data/datapilot.duckdb"))
         neo4j_tool = Neo4jTool(os.getenv("NEO4J_URI", "bolt://localhost:7687"), os.getenv("NEO4J_USER", "neo4j"), os.getenv("NEO4J_PASSWORD", "datapilot"))
         planner = PlannerAgent(duckdb_tool, model, base_url)
@@ -93,19 +117,25 @@ app = FastAPI(title="DataPilot AI", version="0.1.0", lifespan=lifespan)
 
 
 @app.post("/query")
-def query(request: QueryRequest) -> dict[str, Any]:
+def query(request: QueryRequest) -> JSONResponse:
     """Run the Planner -> Executor -> Analyzer pipeline."""
     if not request.question.strip():
         raise HTTPException(status_code=422, detail="Question must not be empty.")
     QUERY_COUNT.inc()
     try:
-        return dict(
-            app.state.datapilot.pipeline.invoke(
-                {"question": request.question, "history": request.history[-8:]}
-            )
+        raw_result = app.state.datapilot.pipeline.invoke(
+            {"question": request.question, "history": request.history[-8:]}
         )
-    except (ValueError, json.JSONDecodeError, duckdb.Error, Neo4jError, requests.RequestException) as exc:
+        safe_result = jsonable_encoder(
+            dict(raw_result),
+            custom_encoder={
+                pd.Timestamp: lambda ts: ts.isoformat(),
+            },
+        )
+        return JSONResponse(content=safe_result)
+    except Exception as exc:
         ERROR_COUNT.inc()
+        LOGGER.exception("Pipeline invocation failed for question '%s': %s", request.question, exc)
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
 
@@ -156,6 +186,9 @@ async def upload(file: UploadFile = File(...)) -> dict[str, Any]:
         with duckdb.connect(app.state.datapilot.duckdb_tool.database_path) as conn:
             rows = conn.execute(f"SELECT COUNT(*) FROM {table_name}").fetchone()[0]
 
+        from app.services.schema_profile import build_schema_profile
+        schema_prof = build_schema_profile(app.state.datapilot.duckdb_tool.database_path, table_name)
+
     except Exception as exc:
         LOGGER.error("Upload & auto-analysis pipeline failed: %s", exc)
         raise HTTPException(status_code=500, detail=f"Failed to process and analyze dataset: {exc}") from exc
@@ -178,33 +211,116 @@ async def upload(file: UploadFile = File(...)) -> dict[str, Any]:
     except ValueError:
         dupes_cnt = 0
 
-    return {
-        "table": table_name,
-        "rows": rows,
-        "cleaning": {
-            "clean_score": clean_qs,
-            "quality_score": clean_qs,
+    # Construct quality issues list
+    issues = []
+    if dupes_cnt > 0:
+        issues.append({
+            "severity": "medium",
+            "column": "Table-level",
+            "description": f"Found {dupes_cnt:,} duplicate rows in raw data.",
+            "suggestion": "Deduplicate records to maintain unique entity identity.",
+        })
+    for c in schema_prof.get("columns", []):
+        if c.get("null_pct", 0) > 10.0:
+            issues.append({
+                "severity": "high" if c["null_pct"] > 30 else "medium",
+                "column": c["name"],
+                "description": f"High null rate: {c['null_pct']:.1f}% missing values.",
+                "suggestion": "Impute missing values or review upstream ingestion.",
+            })
+
+    classification = getattr(report, "classification", {})
+    likely_kpis = classification.get("value_columns", [])
+    likely_dims = classification.get("group_columns", [])
+    suggested_qs = [
+        "What is this dataset about?",
+        "What are the key statistical trends?",
+        "Identify anomalies or unusual values",
+        f"Show top 5 records by {likely_kpis[0]}" if likely_kpis else "Show top 5 records",
+        f"Compare distributions across {likely_dims[0]}" if likely_dims else "Summarize main characteristics",
+    ]
+    domain_name = str(getattr(report, "dataset_type", report_dict.get("dataset_type", "General"))).title()
+
+    unified_report = {
+        **report_dict,
+        "table_name": table_name,
+        "rows_raw": len(df_raw),
+        "rows_clean": rows,
+        "columns_count": len(df_raw.columns),
+        "quality": {
+            "raw_score": max(0, int(clean_qs - (10 if dupes_cnt > 0 else 0))),
+            "clean_score": int(clean_qs),
+            "issues": issues,
+        },
+        "domain": {
+            "domain": domain_name,
+            "confidence": classification.get("confidence", 0.9),
+            "reason": classification.get("reasoning", f"Identified as {domain_name} dataset based on schema and semantic column patterns."),
+            "likely_kpis": likely_kpis,
+            "likely_dimensions": likely_dims,
+            "suggested_questions": suggested_qs,
+        },
+        "profile": schema_prof,
+        "cleaning_summary": {
+            "rows_before": len(df_raw),
             "rows_after": rows,
             "duplicates_removed": dupes_cnt,
         },
-        "report": report_dict,
     }
+
+    # Persist report to DuckDB _dataset_reports table!
+    version = app.state.datapilot.duckdb_tool.save_dataset_report(table_name, unified_report)
+    unified_report["version"] = version
+    app.state.datapilot.duckdb_tool.last_dataset_report = unified_report
+
+    safe_upload_response = jsonable_encoder(
+        {
+            "table": table_name,
+            "rows": rows,
+            "cleaning": {
+                "clean_score": clean_qs,
+                "quality_score": clean_qs,
+                "rows_after": rows,
+                "duplicates_removed": dupes_cnt,
+            },
+            "report": unified_report,
+        },
+        custom_encoder={
+            pd.Timestamp: lambda ts: ts.isoformat(),
+        },
+    )
+    return JSONResponse(content=safe_upload_response)
 
 
 @app.get("/datasets")
-def list_datasets() -> list[dict[str, Any]]:
+def list_datasets() -> JSONResponse:
     """Return all loaded user datasets with report summaries."""
-    return app.state.datapilot.duckdb_tool.get_all_dataset_summaries()
+    summaries = app.state.datapilot.duckdb_tool.get_all_dataset_summaries()
+    return JSONResponse(
+        content=jsonable_encoder(
+            summaries,
+            custom_encoder={
+                pd.Timestamp: lambda ts: ts.isoformat(),
+            },
+        )
+    )
 
 
 @app.get("/datasets/{name}/report")
-def get_dataset_report(name: str, version: int | None = None) -> dict[str, Any]:
+def get_dataset_report(name: str, version: int | None = None) -> JSONResponse:
     """Return JSON dataset report for a table."""
     with REPORT_GEN_LATENCY.time():
         report = app.state.datapilot.duckdb_tool.get_dataset_report(name, version=version)
         if not report:
             raise HTTPException(status_code=404, detail=f"No report found for dataset '{name}'.")
-        return report
+        return JSONResponse(
+            content=jsonable_encoder(
+                report,
+                custom_encoder={
+                    pd.Timestamp: lambda ts: ts.isoformat(),
+                },
+            )
+        )
 
 
 @app.get("/datasets/{name}/report.html", response_class=HTMLResponse)
@@ -227,7 +343,14 @@ def reset() -> dict[str, str]:
     return {"message": "Database and active tables successfully reset."}
 
 
+@app.get("/health")
+def health() -> dict[str, str]:
+    """Health check endpoint."""
+    return {"status": "healthy"}
+
+
 @app.get("/metrics", response_class=PlainTextResponse)
 def metrics() -> PlainTextResponse:
     """Expose Prometheus metrics."""
     return PlainTextResponse(generate_latest(), media_type=CONTENT_TYPE_LATEST)
+

@@ -153,3 +153,103 @@ def test_sales_and_hr_fixtures_produce_non_covid_overviews(sales_fixture_df, hr_
     hr_fallback = analyzer._overview_fallback(hr_overview)
     assert "covid" not in hr_fallback["answer"].lower()
     assert "Human Resources" in hr_fallback["answer"] or "HR" in hr_fallback["answer"] or "employee_data" in hr_fallback["answer"]
+
+
+def test_save_and_get_dataset_report(tmp_path):
+    """Verify DuckDBTool correctly persists and retrieves reports in _dataset_reports."""
+    db_path = str(tmp_path / "test_reports.duckdb")
+    tool = DuckDBTool(db_path)
+
+    sample_report = {
+        "title": "Test Report",
+        "rows_clean": 500,
+        "executive_summary": "Executive summary test.",
+        "quality": {"raw_score": 90, "clean_score": 95, "issues": []},
+        "domain": {"domain": "Sales", "suggested_questions": ["Q1"]},
+    }
+
+    v1 = tool.save_dataset_report("test_table", sample_report)
+    assert v1 == 1
+
+    fetched = tool.get_dataset_report("test_table")
+    assert fetched is not None
+    assert fetched["table_name"] == "test_table"
+    assert fetched["version"] == 1
+    assert fetched["rows_clean"] == 500
+    assert fetched["executive_summary"] == "Executive summary test."
+
+
+def test_get_dataset_report_ondemand_fallback(tmp_path):
+    """Verify get_dataset_report generates report on-the-fly for existing DuckDB tables."""
+    db_path = str(tmp_path / "test_fallback.duckdb")
+    tool = DuckDBTool(db_path)
+
+    # Create a table directly in DuckDB without saving report in _dataset_reports
+    with duckdb.connect(db_path) as conn:
+        conn.execute("CREATE TABLE products (product_id INTEGER, name VARCHAR, price DOUBLE)")
+        conn.execute("INSERT INTO products VALUES (1, 'Widget', 19.99), (2, 'Gadget', 29.99)")
+
+    # Must generate report on-demand instead of returning None
+    report = tool.get_dataset_report("products")
+    assert report is not None
+    assert report["table_name"] == "products"
+    assert report["rows_clean"] == 2
+    assert "columns" in report["profile"]
+    assert report["domain"]["domain"] != ""
+
+
+def test_render_report_html_full_features():
+    """Verify render_report_html includes executive summary, recommendations, limitations, and table stats."""
+    from app.services.report_renderer import render_report_html
+
+    full_report = {
+        "table_name": "orders_sample",
+        "version": 1,
+        "rows_raw": 1000,
+        "rows_clean": 980,
+        "executive_summary": "E-Commerce orders showed high conversion rate across Q1.",
+        "recommendations": ["Optimize supply chain for Category A", "Target repeat customers"],
+        "data_limitations": ["Missing shipping timestamps for 5% of records"],
+        "sections": [
+            {
+                "section_title": "Revenue Analysis",
+                "content": "Total revenue exceeded expectations.",
+                "insight": "Top 10% customers generated 60% revenue.",
+                "skipped": False,
+            }
+        ],
+        "quality": {
+            "raw_score": 85,
+            "clean_score": 98,
+            "issues": [
+                {"severity": "medium", "column": "shipping_date", "description": "Null values", "suggestion": "Impute"}
+            ],
+        },
+        "domain": {
+            "domain": "Sales",
+            "confidence": 0.95,
+            "reason": "Contains order and revenue attributes",
+            "likely_kpis": ["revenue"],
+            "likely_dimensions": ["category"],
+            "suggested_questions": ["What is total revenue?", "Top products by volume?"],
+        },
+        "profile": {
+            "columns": [
+                {"name": "order_id", "type": "INTEGER", "null_pct": 0.0, "distinct_count": 980, "is_candidate_id": True},
+                {"name": "revenue", "type": "DOUBLE", "null_pct": 0.0, "distinct_count": 450, "min": 10.0, "max": 500.0, "mean": 120.5},
+            ],
+            "correlations": [],
+        },
+    }
+
+    html_out = render_report_html(full_report)
+    assert "<!DOCTYPE html>" in html_out
+    assert "orders_sample" in html_out
+    assert "E-Commerce orders showed high conversion rate" in html_out
+    assert "Optimize supply chain for Category A" in html_out
+    assert "Missing shipping timestamps" in html_out
+    assert "Revenue Analysis" in html_out
+    assert "Top 10% customers generated 60% revenue" in html_out
+    assert "order_id" in html_out
+    assert "revenue" in html_out
+

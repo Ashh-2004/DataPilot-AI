@@ -17,8 +17,10 @@ class ReportBuilder:
     """Assembles final executive Report from analysis results, profile metadata, and domain classification."""
 
     def __init__(self, model: str | None = None, base_url: str | None = None) -> None:
-        self.model = model or os.getenv("OLLAMA_MODEL", "llama3.2")
+        raw_model = model or os.getenv("OLLAMA_MODEL", "llama3.2")
         self.base_url = base_url or os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
+        from app.api.main import resolve_ollama_model
+        self.model = resolve_ollama_model(raw_model, self.base_url)
 
     def build(
         self,
@@ -82,6 +84,8 @@ class ReportBuilder:
             data_limitations=data_limitations,
             charts=all_charts,
             generated_at=datetime.now(),
+            profile=profile,
+            classification=classification,
         )
 
     def _generate_executive_summary(
@@ -137,7 +141,7 @@ class ReportBuilder:
                     "model": self.model,
                     "prompt": prompt,
                     "stream": False,
-                    "options": {"temperature": 0.2, "num_predict": 256},
+                    "options": {"temperature": 0.2, "num_predict": 512},
                 },
                 timeout=35,
             )
@@ -146,7 +150,12 @@ class ReportBuilder:
                 clean_json = re.sub(r"^```json\s*", "", raw_text, flags=re.MULTILINE)
                 clean_json = re.sub(r"```$", "", clean_json, flags=re.MULTILINE).strip()
                 import json
-                recs = json.loads(clean_json)
+                try:
+                    recs = json.loads(clean_json)
+                except Exception:
+                    # Regex fallback if JSON was slightly truncated
+                    matches = re.findall(r'"([^"\\]*(?:\\.[^"\\]*)*)"', clean_json)
+                    recs = [m.strip() for m in matches if len(m.strip()) > 15]
                 if isinstance(recs, list) and len(recs) >= 3:
                     return [str(r) for r in recs[:5]]
         except Exception as exc:

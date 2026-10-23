@@ -53,23 +53,47 @@ class AnalyzerAgent:
         overview = state.get("dataset_overview", {})
         summary = results_df.describe().to_string() if not results_df.empty else "No rows returned."
         
-        is_overview = state.get("plan", {}).get("intent") == "dataset_overview"
+        from app.agents.planner import PlannerAgent
+        is_overview = (
+            state.get("plan", {}).get("intent") == "dataset_overview"
+            or PlannerAgent._is_overview_question(state.get("question", ""))
+        )
+        if is_overview and (not overview or not overview.get("tables")):
+            profile, classification, sample = PlannerAgent._load_cached_metadata()
+            if profile or classification:
+                overview = {
+                    "tables": overview.get("tables", []),
+                    "profile": profile or {},
+                    "classification": classification or {},
+                    "sample": sample or [],
+                }
+
         fallback = self._overview_fallback(overview)
         if is_overview:
+            formatted_context = self._format_overview_context(overview, results)
             prompt_text = (
-                "You are an expert AI Data Scientist like Grok or ChatGPT.\n"
-                "The user is asking: 'What is this dataset about?'\n\n"
-                "INSTRUCTIONS:\n"
-                "Provide a comprehensive, beautifully structured dataset overview in Markdown format matching Grok's style.\n\n"
-                "REQUIRED STRUCTURE:\n"
-                "1. **Headline**: Bold title identifying the exact dataset domain (e.g., **This is a Sales & E-Commerce Transactions dataset**).\n"
-                "2. **### Key Characteristics**: Bulleted list with Size (X rows × Y columns), Source/Domain style, and Main Purpose.\n"
-                "3. **### Core Column Categories**: Group columns into logical categories.\n"
-                "4. **### Concluding Summary**: A concise 2-sentence summary explaining what the dataset is used for.\n\n"
-                "CRITICAL RULES:\n"
-                "- Do NOT talk about SQL, database errors, or isolation forest anomaly scores.\n"
-                "- Be helpful, clear, and professional like Grok.\n\n"
-                f"Dataset Profile & Sample: {overview}\n"
+                "You are an expert AI Data Analyst. The user is asking for a comprehensive overview of their uploaded dataset.\n"
+                "Your objective is to provide a clean, beautifully formatted dataset overview in Markdown.\n\n"
+                "CRITICAL RULES & NEGATIVE CONSTRAINTS:\n"
+                "- NEVER write or output Python code, pandas scripts, SQL queries, or data cleaning scripts.\n"
+                "- NEVER explain how to load, parse dates, or analyze the dataset with code.\n"
+                "- DO NOT include code blocks (no ```python, ```sql, etc.).\n"
+                "- DO NOT mention internal database details, DuckDB, tables, SQL execution, or anomaly scores.\n"
+                "- Base your description strictly on the provided dataset context. Do not invent columns or facts.\n"
+                "- Respond STRICTLY in natural English prose using Markdown formatting.\n\n"
+                "REQUIRED OUTPUT STRUCTURE:\n"
+                "1. **Headline**: Bold title identifying the exact dataset domain and volume (e.g., **This is a Sales & E-Commerce Transactions dataset** containing 5,000 records across 12 columns).\n"
+                "2. **### Key Characteristics**:\n"
+                "   - **Domain / Subject**: The business or analytical domain\n"
+                "   - **Scale**: Exact rows × columns\n"
+                "   - **Primary Entity**: What each row represents (e.g., a customer transaction, an employee record)\n"
+                "   - **Core Purpose**: What this dataset tracks and why it is useful\n"
+                "3. **### Core Column Categories**:\n"
+                "   Group columns logically into categories (e.g., Demographics & Identifiers, Numeric & KPI Metrics, Dates & Timestamps, Categorical Attributes). Mention column names in backticks with brief descriptions.\n"
+                "4. **### Analytical Potential & What You Can Ask**:\n"
+                "   A concise 2-3 sentence summary explaining what business or analytical questions can be answered with this dataset. Conclude with a helpful tip noting that the full visual analysis, statistical findings, and HTML/JSON report downloads can be found in the **📊 Dataset Report** tab above.\n\n"
+                f"DATASET CONTEXT:\n{formatted_context}\n"
+
             )
         else:
             prompt_text = (
@@ -174,6 +198,114 @@ class AnalyzerAgent:
             "limitations": [],
             "follow_up_questions": [],
         }
+
+    @staticmethod
+    def _format_overview_context(overview: dict[str, Any], results: list[dict[str, Any]] | None = None) -> str:
+        """Format dataset profile, classification, column groups, and clean sample rows for the overview prompt."""
+        tables = overview.get("tables", [])
+        classification = overview.get("classification", {})
+        profile = overview.get("profile", {})
+        lines: list[str] = []
+
+        domain = classification.get("dataset_type", "General Analytical").replace("_", " ").title()
+        entity = classification.get("key_entity", "record")
+        reason = classification.get("reasoning", "")
+
+        lines.append(f"Domain Classification: {domain}")
+        lines.append(f"Each row represents: a {entity}")
+        if reason:
+            lines.append(f"Domain context: {reason}")
+
+        if tables:
+            tbl = tables[0]
+            name = tbl.get("name", "uploaded_table")
+            row_count = tbl.get("row_count", profile.get("row_count", 0))
+            columns = tbl.get("columns", [])
+            lines.append(f"\nTable: `{name}` | Total Rows: {row_count:,} | Total Columns: {len(columns)}")
+
+            # Column categorization
+            demographics: list[str] = []
+            metrics: list[str] = []
+            dates: list[str] = []
+            categories: list[str] = []
+
+            for c in columns:
+                if isinstance(c, dict):
+                    cname = str(c.get("name", ""))
+                    ctype = str(c.get("type", "")).upper()
+                else:
+                    cname = str(c)
+                    ctype = "TEXT"
+                clower = cname.lower()
+                if any(k in clower for k in ("age", "sex", "gender", "location", "country", "region", "state", "city", "id")):
+                    demographics.append(f"`{cname}` ({ctype})")
+                elif any(t in ctype for t in ("INT", "DOUBLE", "FLOAT", "DECIMAL", "NUMERIC", "BIGINT")):
+                    metrics.append(f"`{cname}` ({ctype})")
+                elif any(t in ctype for t in ("DATE", "TIMESTAMP", "TIME")) or any(k in clower for k in ("date", "time", "year")):
+                    dates.append(f"`{cname}` ({ctype})")
+                else:
+                    categories.append(f"`{cname}` ({ctype})")
+
+            if demographics:
+                lines.append(f"- Demographics & Identifiers: {', '.join(demographics)}")
+            if metrics:
+                lines.append(f"- Numeric & KPI Metrics: {', '.join(metrics)}")
+            if dates:
+                lines.append(f"- Dates & Timestamps: {', '.join(dates)}")
+            if categories:
+                lines.append(f"- Attributes & Categories: {', '.join(categories[:10])}")
+
+            # Clean sample rows (up to 3 rows formatted clearly)
+            sample_rows = tbl.get("sample", []) or (results[:3] if results else [])
+            if sample_rows:
+                lines.append("\nSample Data (First 3 Records):")
+                for i, row in enumerate(sample_rows[:3], start=1):
+                    row_items = [f"{k}: {v}" for k, v in list(row.items())[:8]]
+                    lines.append(f"  Record {i}: " + " | ".join(row_items))
+        elif profile:
+            lines.append(f"Total Rows: {profile.get('row_count', 0)}")
+            lines.append(f"Columns: {list(profile.get('columns', {}).keys())}")
+
+        return "\n".join(lines)
+
+    @staticmethod
+    def _is_valid_overview_answer(answer: str, overview: dict[str, Any]) -> bool:
+        """Validate that the model generated a genuine natural-language overview without code or execution chatter."""
+        if not answer or len(answer.strip()) < 80:
+            return False
+
+        normalized = answer.casefold()
+
+        # Reject answers containing programming code or scripts
+        code_markers = (
+            "```python",
+            "```sql",
+            "```bash",
+            "import pandas",
+            "import numpy",
+            "pd.read_csv",
+            "pd.to_datetime",
+            "def parse",
+            "def clean",
+            "plt.",
+            "sns.",
+        )
+        if any(marker in normalized for marker in code_markers):
+            return False
+
+        # Reject refusal / clarification cop-outs
+        refusal_markers = (
+            "didn't specify",
+            "did not specify",
+            "please let me know which question",
+            "as an ai",
+            "i cannot determine",
+            "no table metadata",
+        )
+        if any(marker in normalized for marker in refusal_markers):
+            return False
+
+        return True
 
     @staticmethod
     def _is_clarification_response(answer: str) -> bool:
@@ -296,8 +428,10 @@ class AnalyzerAgent:
                 f"### Core Column Breakdown & Categories\n"
                 f"{col_breakdown}\n\n"
                 f"### Summary\n"
-                f"In short, the table `{table_name}` is a structured collection of {domain.lower()} data designed for analyzing trends, evaluating key metrics, and performing conversational queries."
+                f"In short, the table `{table_name}` is a structured collection of {domain.lower()} data designed for analyzing trends, evaluating key metrics, and performing conversational queries.\n\n"
+                f"💡 *Tip: You can view and download the full executive report (HTML & JSON) in the **📊 Dataset Report** tab above.*"
             )
+
             sections.append(answer)
             insights.append(f"{domain} table `{table_name}` loaded with {row_count:,} records across {len(column_names)} columns.")
 
