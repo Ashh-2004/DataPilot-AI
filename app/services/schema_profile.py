@@ -18,6 +18,74 @@ LOW_CARDINALITY_THRESHOLD = 20
 SAMPLE_VALUES_COUNT = 5
 
 
+def _batch_column_stats(
+    conn: duckdb.DuckDBPyConnection,
+    table_name: str,
+    col_info: list[tuple[Any, ...]],
+    row_count: int,
+) -> dict[str, dict[str, Any]]:
+    """Compute null_pct, distinct_count, and numeric summary stats across all columns in 1-2 batched scans."""
+    if row_count == 0 or not col_info:
+        return {}
+
+    batched: dict[str, dict[str, Any]] = {}
+    null_distinct_exprs: list[str] = []
+    numeric_cols: list[str] = []
+    numeric_exprs: list[str] = []
+
+    for col_name, col_type, *_ in col_info:
+        quoted = f'"{col_name}"'
+        null_distinct_exprs.append(
+            f"ROUND(100.0 * SUM(CASE WHEN {quoted} IS NULL THEN 1 ELSE 0 END) / COUNT(*), 1)"
+        )
+        null_distinct_exprs.append(f"COUNT(DISTINCT {quoted})")
+        upper_type = str(col_type).upper()
+        if any(t in upper_type for t in ("INT", "DOUBLE", "FLOAT", "DECIMAL", "NUMERIC", "BIGINT", "SMALLINT", "TINYINT", "HUGEINT")):
+            numeric_cols.append(col_name)
+            numeric_exprs.extend([
+                f"MIN({quoted})",
+                f"MAX({quoted})",
+                f"AVG({quoted})",
+                f"MEDIAN({quoted})",
+                f"COALESCE(STDDEV_SAMP({quoted}), 0)",
+                f"QUANTILE_CONT({quoted}, 0.25)",
+                f"QUANTILE_CONT({quoted}, 0.75)",
+            ])
+
+    try:
+        nd_row = conn.execute(f'SELECT {", ".join(null_distinct_exprs)} FROM "{table_name}"').fetchone()
+        if nd_row:
+            for idx, (col_name, *_) in enumerate(col_info):
+                batched[col_name] = {
+                    "null_pct": float(nd_row[2 * idx] or 0),
+                    "distinct_count": int(nd_row[2 * idx + 1] or 0),
+                }
+    except Exception:
+        LOGGER.debug("Batched null/distinct stats fallback for %s", table_name, exc_info=True)
+        return {}
+
+    if numeric_exprs:
+        try:
+            num_row = conn.execute(f'SELECT {", ".join(numeric_exprs)} FROM "{table_name}"').fetchone()
+            if num_row:
+                for idx, col_name in enumerate(numeric_cols):
+                    base = idx * 7
+                    if num_row[base] is not None:
+                        batched[col_name]["numeric_stats"] = (
+                            num_row[base],
+                            num_row[base + 1],
+                            num_row[base + 2],
+                            num_row[base + 3],
+                            num_row[base + 4],
+                            num_row[base + 5],
+                            num_row[base + 6],
+                        )
+        except Exception:
+            LOGGER.debug("Batched numeric stats fallback for %s", table_name, exc_info=True)
+
+    return batched
+
+
 def build_schema_profile(database_path: str, table_name: str) -> dict[str, Any]:
     """Generate a rich profile for a single DuckDB table.
 
@@ -27,13 +95,21 @@ def build_schema_profile(database_path: str, table_name: str) -> dict[str, Any]:
     Each column profile has: name, type, null_pct, distinct_count, min, max,
     mean, median, std, p25, p75, sample_values, top_5, is_candidate_id, is_constant.
     """
-    with duckdb.connect(database_path, read_only=True) as conn:
+    with duckdb.connect(database_path) as conn:
         row_count = conn.execute(f'SELECT COUNT(*) FROM "{table_name}"').fetchone()[0]
         col_info = conn.execute(f'DESCRIBE "{table_name}"').fetchall()
+        batched_stats = _batch_column_stats(conn, table_name, col_info, row_count)
 
         columns: list[dict[str, Any]] = []
         for col_name, col_type, *_ in col_info:
-            profile = _profile_column(conn, table_name, col_name, col_type, row_count)
+            profile = _profile_column(
+                conn,
+                table_name,
+                col_name,
+                col_type,
+                row_count,
+                precomputed=batched_stats.get(col_name),
+            )
             columns.append(profile)
 
         correlations = _compute_numeric_correlations(conn, table_name, columns)
@@ -43,11 +119,16 @@ def build_schema_profile(database_path: str, table_name: str) -> dict[str, Any]:
         "row_count": row_count,
         "columns": columns,
         "correlations": correlations,
+        "primary_key_candidates": [c["name"] for c in columns if c.get("is_primary_key_candidate")],
+        "foreign_key_candidates": [c["name"] for c in columns if c.get("is_foreign_key_candidate")],
+        "kpi_candidates": [c["name"] for c in columns if c.get("is_kpi_candidate")],
     }
 
 
 def profile_to_prompt_text(profile: dict[str, Any]) -> str:
     """Render a schema profile as compact text for injection into LLM prompts."""
+    from app.services.agent_security import sanitize_untrusted_data
+
     lines: list[str] = []
     lines.append(f"Table: {profile['table_name']} ({profile['row_count']} rows)")
     for col in profile["columns"]:
@@ -59,15 +140,20 @@ def profile_to_prompt_text(profile: dict[str, Any]) -> str:
         if col.get("mean") is not None:
             parts.append(f"mean={col['mean']}")
         if col.get("sample_values"):
-            samples = ", ".join(str(v) for v in col["sample_values"][:SAMPLE_VALUES_COUNT])
-            parts.append(f"examples=[{samples}]")
+            safe_examples = sanitize_untrusted_data(
+                col["sample_values"][:SAMPLE_VALUES_COUNT],
+                max_cell_chars=60,
+                max_rows=SAMPLE_VALUES_COUNT,
+                max_total_chars=300,
+            ).replace("\n", " ")
+            parts.append(f"examples={safe_examples}")
         lines.append(" | ".join(parts))
     return "\n".join(lines)
 
 
 def all_tables_prompt_text(database_path: str, exclude_raw: bool = True) -> str:
     """Build prompt text covering all user tables in the database."""
-    with duckdb.connect(database_path, read_only=True) as conn:
+    with duckdb.connect(database_path) as conn:
         tables = [row[0] for row in conn.execute("SHOW TABLES").fetchall()]
 
     if not tables:
@@ -75,7 +161,7 @@ def all_tables_prompt_text(database_path: str, exclude_raw: bool = True) -> str:
 
     profiles: list[str] = []
     for table in tables:
-        if exclude_raw and table.endswith("__raw"):
+        if table.startswith("_") or (exclude_raw and table.endswith("__raw")) or "__v" in table:
             continue
         try:
             profile = build_schema_profile(database_path, table)
@@ -95,6 +181,7 @@ def _profile_column(
     col_name: str,
     col_type: str,
     total_rows: int,
+    precomputed: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build the profile dict for a single column."""
     profile: dict[str, Any] = {
@@ -112,41 +199,66 @@ def _profile_column(
         "sample_values": [],
         "top_5": [],
         "is_candidate_id": False,
+        "is_primary_key_candidate": False,
+        "is_foreign_key_candidate": False,
+        "is_kpi_candidate": False,
         "is_constant": False,
     }
     if total_rows == 0:
         return profile
 
     quoted = f'"{col_name}"'
-    stats = conn.execute(
-        f"SELECT "
-        f"  ROUND(100.0 * SUM(CASE WHEN {quoted} IS NULL THEN 1 ELSE 0 END) / COUNT(*), 1) AS null_pct, "
-        f"  COUNT(DISTINCT {quoted}) AS distinct_count "
-        f'FROM "{table}"'
-    ).fetchone()
-    profile["null_pct"] = float(stats[0] or 0)
-    profile["distinct_count"] = int(stats[1] or 0)
+    if precomputed and "null_pct" in precomputed and "distinct_count" in precomputed:
+        profile["null_pct"] = float(precomputed["null_pct"])
+        profile["distinct_count"] = int(precomputed["distinct_count"])
+    else:
+        stats = conn.execute(
+            f"SELECT "
+            f"  ROUND(100.0 * SUM(CASE WHEN {quoted} IS NULL THEN 1 ELSE 0 END) / COUNT(*), 1) AS null_pct, "
+            f"  COUNT(DISTINCT {quoted}) AS distinct_count "
+            f'FROM "{table}"'
+        ).fetchone()
+        profile["null_pct"] = float(stats[0] or 0)
+        profile["distinct_count"] = int(stats[1] or 0)
 
-    # Candidate ID and Constant flags
+    # Candidate ID, Primary Key, Foreign Key, and Constant flags
     profile["is_constant"] = profile["distinct_count"] <= 1
+    col_lower = col_name.lower().strip()
+    is_key_named = col_lower == "id" or col_lower.endswith(("_id", "_key", "_code"))
     if total_rows > 0:
         profile["is_candidate_id"] = (profile["distinct_count"] / total_rows) >= 0.95
+        profile["is_primary_key_candidate"] = (
+            profile["null_pct"] == 0.0
+            and profile["distinct_count"] == total_rows
+            and (is_key_named or total_rows >= 2)
+        )
+        profile["is_foreign_key_candidate"] = bool(
+            is_key_named and not profile["is_primary_key_candidate"]
+        )
 
     upper_type = col_type.upper()
     is_numeric = any(t in upper_type for t in ("INT", "DOUBLE", "FLOAT", "DECIMAL", "NUMERIC", "BIGINT", "SMALLINT", "TINYINT", "HUGEINT"))
     is_date = any(t in upper_type for t in ("DATE", "TIMESTAMP", "TIME"))
+    kpi_keywords = ("amount", "revenue", "price", "sales", "total", "cost", "profit", "salary", "qty", "quantity", "score", "rate", "balance")
+    profile["is_kpi_candidate"] = bool(
+        is_numeric and not is_key_named and (any(k in col_lower for k in kpi_keywords) or not profile["is_primary_key_candidate"])
+    )
 
     if is_numeric:
         try:
-            row = conn.execute(
-                f'SELECT '
-                f'  MIN({quoted}), MAX({quoted}), '
-                f'  AVG({quoted}), MEDIAN({quoted}), '
-                f'  COALESCE(STDDEV_SAMP({quoted}), 0), '
-                f'  QUANTILE_CONT({quoted}, 0.25), '
-                f'  QUANTILE_CONT({quoted}, 0.75) '
-                f'FROM "{table}" WHERE {quoted} IS NOT NULL'
-            ).fetchone()
+            row = (
+                precomputed.get("numeric_stats")
+                if precomputed and precomputed.get("numeric_stats") is not None
+                else conn.execute(
+                    f'SELECT '
+                    f'  MIN({quoted}), MAX({quoted}), '
+                    f'  AVG({quoted}), MEDIAN({quoted}), '
+                    f'  COALESCE(STDDEV_SAMP({quoted}), 0), '
+                    f'  QUANTILE_CONT({quoted}, 0.25), '
+                    f'  QUANTILE_CONT({quoted}, 0.75) '
+                    f'FROM "{table}" WHERE {quoted} IS NOT NULL'
+                ).fetchone()
+            )
             if row and row[0] is not None:
                 profile["min"] = _safe_value(row[0])
                 profile["max"] = _safe_value(row[1])

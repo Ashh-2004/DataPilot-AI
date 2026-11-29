@@ -295,6 +295,7 @@ def outlier_detection(
     flagged_pct = round((flagged_count / len(df)) * 100.0, 1)
 
     # SHAP explanations attempt on representative sample for high performance
+    top_drivers = ", ".join(num_cols[:2])
     try:
         import shap
         sample_size = min(100, len(num_df))
@@ -859,4 +860,111 @@ def domain_sensor_kpis(df: pd.DataFrame, profile: dict, classification: dict) ->
         section_title="Sensor IoT Telemetry Metrics",
         content=f"Signal stability and telemetry reading analysis for sensor attribute '{val_col}'.",
         insight=f"Sensor telemetry signal mean is {df[val_col].mean():.2f} with standard deviation {df[val_col].std():.2f}." if val_col in df.columns else "Sensor telemetry analyzed.",
+    )
+
+
+def forecasting_analysis(
+    df: pd.DataFrame, profile: dict[str, Any], classification: dict[str, Any]
+) -> AnalysisResult:
+    """Run chronological time-series forecasting with holdout evaluation."""
+    from app.ml.forecaster import TimeSeriesForecaster
+
+    dt_cols = profile.get("datetime_cols", [])
+    num_cols = profile.get("numeric_cols", [])
+    date_col = (classification.get("date_columns") or dt_cols or [None])[0]
+    val_col = (classification.get("value_columns") or num_cols or [None])[0]
+    if not date_col or not val_col:
+        return AnalysisResult(
+            section_title="Time-Series Forecasting",
+            content="Missing datetime or numeric column.",
+            skipped=True,
+            skip_reason="Missing datetime or numeric column.",
+        )
+
+    res = TimeSeriesForecaster.forecast(df, date_col=date_col, value_col=val_col, horizon=4)
+    if res.get("status") != "completed":
+        return AnalysisResult(
+            section_title="Time-Series Forecasting",
+            content=res.get("reason", "Forecasting skipped."),
+            skipped=True,
+            skip_reason=res.get("reason", "Insufficient data."),
+        )
+
+    perf = res["model_performance"]
+    fut_df = pd.DataFrame(res["forecast"])
+    return AnalysisResult(
+        section_title=f"Time-Series Forecast ({val_col})",
+        content=(
+            f"Evaluated RidgeTrendSeasonal on {perf['test_periods']} holdout {res['frequency']} period(s) "
+            f"(MAE={perf['mae']}, RMSE={perf['rmse']})."
+        ),
+        table=fut_df,
+        insight=f"Next-period forecast for `{val_col}` is {fut_df.iloc[0]['forecast']:,.2f} (MAE={perf['mae']}).",
+        charts=[
+            ChartSpec(
+                chart_type="line",
+                title=f"Forecast: {val_col}",
+                x="period",
+                y="forecast",
+                data=fut_df,
+            )
+        ],
+    )
+
+
+def segmentation_analysis(
+    df: pd.DataFrame, profile: dict[str, Any], classification: dict[str, Any]
+) -> AnalysisResult:
+    """Run KMeans segmentation with silhouette evaluation."""
+    from app.ml.segmentation import CustomerSegmenter
+
+    num_cols = profile.get("numeric_cols", [])
+    res = CustomerSegmenter.segment(df, feature_cols=num_cols[:5] if num_cols else None)
+    if res.get("status") != "completed":
+        return AnalysisResult(
+            section_title="Entity Segmentation",
+            content=res.get("reason", "Segmentation skipped."),
+            skipped=True,
+            skip_reason=res.get("reason", "Insufficient features."),
+        )
+
+    prof_df = pd.DataFrame([
+        {"Segment": p["segment_id"], "Size": p["size"], "Share %": p["share_pct"], **p["feature_means"]}
+        for p in res["cluster_profiles"]
+    ])
+    return AnalysisResult(
+        section_title="Entity Segmentation (KMeans)",
+        content=f"Identified {res['n_clusters']} clusters across {len(res['features_used'])} scaled features (silhouette={res['silhouette_score']}).",
+        table=prof_df,
+        insight=f"Optimal segmentation found {res['n_clusters']} clusters (silhouette score={res['silhouette_score']}).",
+        charts=[ChartSpec(chart_type="bar", title="Segment Sizes", x="Segment", y="Size", data=prof_df)],
+    )
+
+
+def churn_prediction_analysis(
+    df: pd.DataFrame, profile: dict[str, Any], classification: dict[str, Any]
+) -> AnalysisResult:
+    """Run leakage-safe churn prediction when a valid binary target exists."""
+    from app.ml.churn_predictor import ChurnPredictor
+
+    target_col = classification.get("status_column")
+    res = ChurnPredictor.predict(df, target_col=target_col)
+    if res.get("status") != "completed":
+        return AnalysisResult(
+            section_title="Churn Prediction",
+            content=res.get("reason", "Churn prediction skipped."),
+            skipped=True,
+            skip_reason=res.get("reason", "No valid binary target."),
+        )
+
+    perf = res["model_performance"]
+    drivers_df = pd.DataFrame(res["top_risk_factors"])
+    return AnalysisResult(
+        section_title=f"Churn Risk Model ({res['target_column']})",
+        content=(
+            f"Trained {perf['model']} on {perf['train_rows']} rows and evaluated on {perf['test_rows']} holdout rows "
+            f"(F1={perf['f1']}, Accuracy={perf['accuracy']})."
+        ),
+        table=drivers_df if not drivers_df.empty else None,
+        insight=f"Churn model achieved F1={perf['f1']} and Accuracy={perf['accuracy']} on holdout test data.",
     )

@@ -1,0 +1,34 @@
+{
+  "name": "DataPilot AI — Scheduled Report Delivery",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "datapilot-reports",
+        "responseMode": "onReceived",
+        "options": {}
+      },
+      "name": "Scheduled Report Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [240, 300]
+    },
+    {
+      "parameters": {
+        "toEmail": "={{ $json.body.recipient || 'analytics@company.com' }}",
+        "subject": "={{ 'DataPilot ' + ($json.body.frequency || 'Scheduled') + ' Report: ' + ($json.body.table_name || 'Dataset') }}",
+        "text": "={{ $json.body.executive_summary }}"
+      },
+      "name": "Deliver Executive Summary Email",
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2,
+      "position": [540, 300]
+    }
+  ],
+  "connections": {
+    "Scheduled Report Webhook": {
+      "main": [[{"node": "Deliver Executive Summary Email", "type": "main", "index": 0}]]
+    }
+  },
+  "active": false
+}

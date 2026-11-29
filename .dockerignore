@@ -1,0 +1,79 @@
+
+# Git
+.git
+.gitignore
+.gitattributes
+
+# Python environments
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Environment and secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+secrets/
+
+# IDE and editor files
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Documentation and office files
+*.pdf
+*.doc
+*.docx
+*.ppt
+*.pptx
+*.xls
+*.xlsx
+*.odt
+*.ods
+*.odp
+
+# Logs
+logs/
+*.log
+
+# Local databases and persistent data (keep data/ directory for COPY data ./data)
+*.duckdb
+*.duckdb.wal
+*.duckdb.tmp
+data/*.duckdb*
+data/raw/
+data/upload_jobs/
+data/upload_previews/
+uploads/
+backups/
+
+# Notebooks
+.ipynb_checkpoints/
+
+# Frontend development
+node_modules/
+dist/
+build/
+.streamlit/secrets.toml
+
+# Temporary files
+*.tmp
+*.bak
+*.old
+.DS_Store
+Thumbs.db
+
+# Test and benchmark artifacts
+scratch/
+bench_phase*.py

@@ -1,0 +1,21 @@
+product_id,product_name,category,unit_price,cost
+PROD_001,Laptop Pro,Apparel,440.96,185.29
+PROD_002,Ergonomic Desk,Electronics,477.67,47.21
+PROD_003,Wireless Headphones,Books,772.9,154.62
+PROD_004,Mechanical Keyboard,Furniture,493.49,270.85
+PROD_005,Office Chair,Books,284.71,269.71
+PROD_006,Cotton Hoodie,Furniture,255.61,240.61
+PROD_007,Running Shoes,Furniture,148.91,117.14
+PROD_008,Python Deep Dive,Books,243.88,228.88
+PROD_009,Coffee Maker,Home & Kitchen,350.25,159.34
+PROD_010,Blender 5000,Furniture,403.97,388.97
+PROD_011,Smart Watch,Furniture,356.08,341.08
+PROD_012,Standing Desk Mat,Books,306.47,291.47
+PROD_013,Winter Jacket,Furniture,175.1,102.03
+PROD_014,Leather Backpack,Furniture,574.85,109.87
+PROD_015,Data Science Handbook,Books,636.34,25.77
+PROD_016,Air Fryer,Books,492.65,287.16
+PROD_017,Noise Cancelling Earbuds,Electronics,742.51,53.25
+PROD_018,LED Monitor 27in,Home & Kitchen,527.84,181.34
+PROD_019,Gaming Mouse,Home & Kitchen,733.67,88.67
+PROD_020,Bookshelf 5-Tier,Furniture,683.03,359.35

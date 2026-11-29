@@ -2,14 +2,54 @@
 
 import json
 import os
+import time
+from pathlib import Path
 from typing import Any
 
+import openpyxl
 import pandas as pd
 import plotly.express as px
+import pyarrow
 import requests
 import streamlit as st
 
 API_URL = os.getenv("API_URL", "http://localhost:8000")
+
+
+def get_api_headers(admin: bool = False) -> dict[str, str]:
+    """Build authentication headers for DataPilot backend API requests without exposing secrets to the browser."""
+    headers: dict[str, str] = {}
+    api_key = os.getenv("DATAPILOT_API_KEY", "").strip()
+    admin_key = os.getenv("DATAPILOT_ADMIN_KEY", "").strip()
+    if admin and admin_key:
+        headers["X-API-Key"] = admin_key
+    elif api_key:
+        headers["X-API-Key"] = api_key
+    elif admin and api_key:
+        headers["X-API-Key"] = api_key
+    return headers
+
+
+def api_request(method: str, path: str, *, admin: bool = False, **kwargs: Any) -> requests.Response:
+    """Centralized API request helper that injects DataPilot auth headers."""
+    headers = dict(kwargs.pop("headers", None) or {})
+    for key, val in get_api_headers(admin=admin).items():
+        headers.setdefault(key, val)
+    url = f"{API_URL}{path}" if path.startswith("/") else f"{API_URL}/{path}"
+    return requests.request(method=method.upper(), url=url, headers=headers, **kwargs)
+
+
+@st.cache_data(ttl=5, show_spinner=False)
+def _fetch_datasets_cached(api_url: str, api_key: str) -> list[dict[str, Any]]:
+    """Cache /datasets across tabs within a short TTL to avoid 3x duplicate calls per rerun."""
+    headers = {"X-API-Key": api_key} if api_key else {}
+    resp = requests.get(f"{api_url}/datasets", headers=headers, timeout=10)
+    return resp.json() if resp.ok else []
+
+
+def get_datasets_list() -> list[dict[str, Any]]:
+    """Return cached dataset summaries using current server-side API credentials."""
+    return _fetch_datasets_cached(API_URL, os.getenv("DATAPILOT_API_KEY", "").strip())
 
 st.set_page_config(
     page_title="DataPilot AI | Conversational Data Scientist",
@@ -70,6 +110,27 @@ if "messages" not in st.session_state:
     st.session_state.messages = []
 if "last_upload" not in st.session_state:
     st.session_state.last_upload = None
+if "pending_preview" not in st.session_state:
+    st.session_state.pending_preview = None
+
+
+def load_uploaded_dataframe(file: Any, filename: str, sheet_name: str | None = None) -> pd.DataFrame:
+    """Load DataFrame from file path or file-like object using unified ingestion validation."""
+    import tempfile
+    from app.services.ingestion import load_tabular_file
+
+    if isinstance(file, (str, Path)):
+        return load_tabular_file(file, filename=filename, sheet_name=sheet_name, enforce_limits=False).df
+
+    suffix = Path(filename).suffix.lower()
+    with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
+        tmp_path = Path(tmp.name)
+        data = file.read() if hasattr(file, "read") else bytes(file)
+        tmp.write(data)
+    try:
+        return load_tabular_file(tmp_path, filename=filename, sheet_name=sheet_name, enforce_limits=False).df
+    finally:
+        tmp_path.unlink(missing_ok=True)
 
 
 def render_safe_table(df: pd.DataFrame) -> None:
@@ -82,27 +143,27 @@ def render_safe_table(df: pd.DataFrame) -> None:
         st.table(df.head(25))
 
 
-def render_plotly_chart(chart: Any) -> None:
-    """Render Plotly chart based on ChartSpec dictionary or dataclass."""
+def render_plotly_chart(chart: Any, df_override: pd.DataFrame | None = None, key: str | None = None, on_select: str | None = None) -> Any:
+    """Render Plotly chart based on ChartSpec dictionary or dataclass and return the figure."""
     if isinstance(chart, dict):
-        chart_type = chart.get("chart_type")
+        chart_type = chart.get("chart_type") or chart.get("type")
         title = chart.get("title", "")
         x = chart.get("x")
         y = chart.get("y")
         color = chart.get("color")
         data_records = chart.get("data", [])
-        df = pd.DataFrame(data_records) if data_records else pd.DataFrame()
+        df = df_override if df_override is not None else (pd.DataFrame(data_records) if data_records else pd.DataFrame())
     else:
-        chart_type = getattr(chart, "chart_type", None)
+        chart_type = getattr(chart, "chart_type", None) or getattr(chart, "type", None)
         title = getattr(chart, "title", "")
         x = getattr(chart, "x", None)
         y = getattr(chart, "y", None)
         color = getattr(chart, "color", None)
         data = getattr(chart, "data", None)
-        df = data if isinstance(data, pd.DataFrame) else pd.DataFrame()
+        df = df_override if df_override is not None else (data if isinstance(data, pd.DataFrame) else pd.DataFrame())
 
     if df.empty:
-        return
+        return None
 
     try:
         if chart_type == "line":
@@ -110,7 +171,7 @@ def render_plotly_chart(chart: Any) -> None:
         elif chart_type == "bar":
             fig = px.bar(df, x=x, y=y, color=color, title=title)
         elif chart_type == "histogram":
-            fig = px.histogram(df, x=x, y=y, color=color, title=title)
+            fig = px.histogram(df, x=x, color=color, title=title)
         elif chart_type == "scatter":
             fig = px.scatter(df, x=x, y=y, color=color, title=title)
         elif chart_type == "heatmap":
@@ -124,13 +185,83 @@ def render_plotly_chart(chart: Any) -> None:
         else:
             fig = px.bar(df, x=x, y=y, title=title)
 
-        st.plotly_chart(fig, use_container_width=True)
+        kwargs: dict[str, Any] = {"use_container_width": True}
+        if key:
+            kwargs["key"] = key
+        if on_select:
+            kwargs["on_select"] = on_select
+        st.plotly_chart(fig, **kwargs)
+        return fig
     except Exception as exc:
         st.caption(f"Chart render warning: {exc}")
+        return None
+
+
+def render_dataset_health(report: dict[str, Any]) -> None:
+    """Display the Dataset Health section above the report."""
+    health = report.get("quality_health") or report.get("profile", {}).get("quality_health")
+    if not health:
+        if "score" in report:
+            health = report
+        else:
+            q_info = report.get("quality", {})
+            raw_s = q_info.get("raw_score", report.get("key_metrics", {}).get("Data Quality Score", 100))
+            if isinstance(raw_s, str):
+                cleaned_str = raw_s.split("/")[0].replace(",", "").strip()
+                try:
+                    score_val = float(cleaned_str)
+                except ValueError:
+                    score_val = 100.0
+            else:
+                try:
+                    score_val = float(raw_s)
+                except (ValueError, TypeError):
+                    score_val = 100.0
+
+            prof_info = report.get("profile", {})
+            missing_map = prof_info.get("missing_pct", {})
+            avg_missing = (
+                float(sum(missing_map.values()) / max(len(missing_map), 1))
+                if isinstance(missing_map, dict) and missing_map
+                else 0.0
+            )
+            dupes = prof_info.get(
+                "duplicate_row_count",
+                report.get("cleaning_summary", {}).get("duplicates_removed", 0),
+            )
+            type_cnt = sum(1 for iss in q_info.get("issues", []) if "type" in str(iss).lower())
+
+            health = {
+                "score": score_val,
+                "missing_pct": avg_missing,
+                "duplicate_rows": dupes,
+                "type_issues": type_cnt,
+            }
+
+    score = float(health.get("score", 100.0))
+    missing_pct = float(health.get("missing_pct", 0.0))
+    duplicate_rows = int(health.get("duplicate_rows", 0))
+    type_issues = int(health.get("type_issues", 0))
+
+    st.subheader("Dataset Health")
+    st.metric("Quality Score", f"{score:.0f}/100")
+
+    c1, c2, c3 = st.columns(3)
+    c1.metric("Missing Values %", f"{missing_pct:.1f}%")
+    c2.metric("Duplicate Rows", f"{duplicate_rows:,}")
+    c3.metric("Type Issues", f"{type_issues:,}")
+
+    if score < 70:
+        st.warning("Dataset has quality issues. Consider cleaning before analysis.")
+    elif score >= 90:
+        st.success("Dataset looks clean.")
 
 
 def render_auto_report(report: dict[str, Any]) -> None:
     """Render auto-generated executive dataset report in Streamlit UI."""
+    render_dataset_health(report)
+    st.markdown("---")
+
     title = report.get("title", "Auto-Analysis Report")
     dataset_type = report.get("dataset_type", "generic")
     key_entity = report.get("key_entity", "record")
@@ -153,7 +284,7 @@ def render_auto_report(report: dict[str, Any]) -> None:
 
     # Sections
     sections = report.get("sections", [])
-    for sec in sections:
+    for sec_idx, sec in enumerate(sections):
         if sec.get("skipped"):
             continue
         sec_title = sec.get("section_title", sec.get("title", "Analysis Section"))
@@ -163,8 +294,8 @@ def render_auto_report(report: dict[str, Any]) -> None:
             if tbl_data:
                 df_tbl = pd.DataFrame(tbl_data) if isinstance(tbl_data, list) else tbl_data
                 render_safe_table(df_tbl)
-            for chart in sec.get("charts", []):
-                render_plotly_chart(chart)
+            for chart_idx, chart in enumerate(sec.get("charts", [])):
+                render_plotly_chart(chart, key=f"auto_report_sec_{sec_idx}_chart_{chart_idx}")
             if sec.get("insight"):
                 st.caption(f"💡 {sec['insight']}")
 
@@ -188,14 +319,15 @@ with st.sidebar:
     st.markdown("---")
 
     uploaded = st.file_uploader(
-        "Upload CSV, JSON, Excel, or Parquet",
-        type=["csv", "json", "xlsx", "xls", "parquet"],
+        "Upload CSV, JSON, Excel, or Parquet (Select one or several)",
+        type=["csv", "xlsx", "xls", "json", "parquet"],
+        accept_multiple_files=True,
     )
 
     # Backend API connectivity check
     backend_online = False
     try:
-        health_check = requests.get(f"{API_URL}/metrics", timeout=1.5)
+        health_check = api_request("GET", "/metrics", timeout=1.5)
         backend_online = health_check.status_code == 200
     except Exception:
         backend_online = False
@@ -204,46 +336,144 @@ with st.sidebar:
         st.caption("🟢 Backend API Connected (`" + API_URL + "`)")
     else:
         st.warning(f"⚠️ Backend API is offline at `{API_URL}`. Start it by running `python main.py` in another terminal.")
-    if uploaded is not None and st.button("🚀 Load into Engine", use_container_width=True):
-        with st.spinner("DataPilot is analyzing your data and assembling comprehensive dataset report..."):
+
+    preview_before_load = st.checkbox("Preview & approve cleaning before loading", value=False)
+
+    if uploaded and preview_before_load and len(uploaded) == 1 and st.button("🔍 Preview Cleaning", use_container_width=True):
+        with st.spinner("Validating file and previewing cleaning changes..."):
             try:
-                response = requests.post(
-                    f"{API_URL}/upload",
-                    files={"file": (uploaded.name, uploaded.getvalue())},
-                    timeout=300,
+                prev_res = api_request(
+                    "POST",
+                    "/upload/preview",
+                    files={"file": (uploaded[0].name, uploaded[0].getvalue())},
+                    timeout=30,
+                )
+                prev_res.raise_for_status()
+                st.session_state.pending_preview = prev_res.json()
+                st.rerun()
+            except Exception as exc:
+                st.error(f"Preview failed: {exc}")
+
+    if st.session_state.pending_preview:
+        prev = st.session_state.pending_preview
+        cleaning_prev = prev.get("cleaning", {})
+        rvc = cleaning_prev.get("raw_vs_clean", {})
+        st.markdown("---")
+        st.subheader("🧹 Cleaning Preview")
+        st.caption(
+            f"Table: `{prev.get('table_name')}` | "
+            f"Raw: {rvc.get('rows_before', 0):,}×{rvc.get('columns_before', 0)} → "
+            f"Clean: {rvc.get('rows_after', 0):,}×{rvc.get('columns_after', 0)} | "
+            f"Score: {rvc.get('raw_score', 0)} → {rvc.get('clean_score', 0)}"
+        )
+        if cleaning_prev.get("audit_trail"):
+            with st.expander("Cleaning Audit Trail", expanded=False):
+                for entry in cleaning_prev["audit_trail"]:
+                    st.markdown(f"- **{entry.get('step')}**: {entry.get('action')} ({entry.get('detail', '')})")
+        sample_preview_rows = prev.get("preview_rows") or prev.get("sample_rows") or cleaning_prev.get("sample_rows")
+        if sample_preview_rows:
+            with st.expander("👀 Data Preview (Sample Rows)", expanded=False):
+                render_safe_table(pd.DataFrame(sample_preview_rows))
+        ap_c1, ap_c2 = st.columns(2)
+        with ap_c1:
+            if st.button("✅ Approve & Load", use_container_width=True):
+                try:
+                    ap_res = api_request("POST", f"/upload/approve/{prev['preview_id']}", timeout=30)
+                    ap_res.raise_for_status()
+                    job = ap_res.json()
+                    job_id = job["job_id"]
+                    for _ in range(600):
+                        s_res = api_request("GET", f"/jobs/{job_id}", timeout=10)
+                        s_res.raise_for_status()
+                        st_json = s_res.json()
+                        if st_json.get("status") == "completed":
+                            r_res = api_request("GET", f"/jobs/{job_id}/result", timeout=30)
+                            r_res.raise_for_status()
+                            st.session_state.last_upload = r_res.json()
+                            st.session_state.pending_preview = None
+                            _fetch_datasets_cached.clear()
+                            st.rerun()
+                        if st_json.get("status") == "failed":
+                            raise RuntimeError(st_json.get("error", "Approved upload failed."))
+                        time.sleep(1)
+                except Exception as exc:
+                    st.error(f"Approval failed: {exc}")
+        with ap_c2:
+            if st.button("❌ Cancel", use_container_width=True):
+                try:
+                    api_request("POST", f"/upload/reject/{prev['preview_id']}", timeout=10)
+                except Exception:
+                    pass
+                st.session_state.pending_preview = None
+                st.rerun()
+
+    if uploaded and st.button("🚀 Load into Engine", use_container_width=True):
+        with st.spinner("DataPilot is analyzing your dataset(s) and detecting table relationships..."):
+            try:
+                if len(uploaded) == 1:
+                    files_payload = {"file": (uploaded[0].name, uploaded[0].getvalue())}
+                else:
+                    files_payload = [("files", (f.name, f.getvalue())) for f in uploaded]
+
+                response = api_request(
+                    "POST",
+                    "/upload",
+                    files=files_payload,
+                    timeout=30,
                 )
                 response.raise_for_status()
-                upload_data = response.json()
+                job = response.json()
+                job_id = job.get("job_id")
+                if not job_id:
+                    raise RuntimeError("Backend did not return an upload job ID.")
+
+                progress = st.progress(0.0, text="Upload queued...")
+                upload_data = None
+                for _ in range(600):
+                    status_response = api_request("GET", f"/jobs/{job_id}", timeout=10)
+                    status_response.raise_for_status()
+                    status = status_response.json()
+                    completed_files = status.get("completed_files", 0)
+                    total_files = max(status.get("total_files", len(uploaded)), 1)
+                    progress.progress(
+                        min(completed_files / total_files, 0.99),
+                        text=f"{status.get('stage', 'Processing')} ({completed_files}/{total_files} files)",
+                    )
+                    if status.get("status") == "completed":
+                        result_response = api_request("GET", f"/jobs/{job_id}/result", timeout=30)
+                        result_response.raise_for_status()
+                        upload_data = result_response.json()
+                        progress.progress(1.0, text="Analysis completed")
+                        break
+                    if status.get("status") == "failed":
+                        raise RuntimeError(status.get("error", "Background upload analysis failed."))
+                    time.sleep(1)
+
+                if upload_data is None:
+                    raise TimeoutError(f"Upload job {job_id} did not complete within the polling window.")
                 st.session_state.last_upload = upload_data
-                st.success(f"Successfully loaded {upload_data['rows']:,} rows into `{upload_data['table']}`! You can explore in Chat or view/download the full analysis in the **📊 Dataset Report** tab.")
+                _fetch_datasets_cached.clear()
+
+                if "tables" in upload_data:
+                    tbl_list = ", ".join([f"`{t}`" for t in upload_data["tables"]])
+                    st.success(f"Successfully loaded {len(upload_data['tables'])} tables: {tbl_list}! Cross-table relationships have been analyzed.")
+                else:
+                    st.success(f"Successfully loaded {upload_data['rows']:,} rows into `{upload_data['table']}`! You can explore in Chat or view/download the full analysis in the **📊 Dataset Report** tab.")
+                st.rerun()
             except Exception as e:
-                st.error(f"Report generation failed: {e}")
+                st.error(f"Upload and analysis failed: {e}")
                 st.stop()
 
-    if st.session_state.last_upload and st.session_state.last_upload.get("cleaning"):
-        cleaning = st.session_state.last_upload["cleaning"]
+    if st.session_state.last_upload:
+        last_up = st.session_state.last_upload
+        upload_report = last_up.get("report")
         st.markdown("---")
-        st.subheader("📊 Dataset Health")
-        raw_q = cleaning.get("clean_score", cleaning.get("quality_score", 100))
-        if isinstance(raw_q, str):
-            cleaned_str = raw_q.split("/")[0].replace(",", "").strip()
-            try:
-                q_score = float(cleaned_str)
-            except ValueError:
-                q_score = 100.0
-        else:
-            try:
-                q_score = float(raw_q)
-            except (ValueError, TypeError):
-                q_score = 100.0
+        if upload_report:
+            render_dataset_health(upload_report)
+        elif last_up.get("cleaning"):
+            render_dataset_health(last_up.get("cleaning", {}))
 
-        q_score = max(0.0, min(100.0, q_score))
-        st.progress(q_score / 100.0, text=f"Clean Data Quality: {q_score:.1f}/100")
-
-        c1, c2 = st.columns(2)
-        c1.metric("Clean Rows", f"{cleaning.get('rows_after', 0):,}")
-        c2.metric("Dupes Removed", f"{cleaning.get('duplicates_removed', 0):,}")
-
+        cleaning = last_up.get("cleaning", {})
         if cleaning.get("columns_renamed"):
             with st.expander("Column Mapping"):
                 st.json(cleaning["columns_renamed"])
@@ -251,17 +481,29 @@ with st.sidebar:
     st.markdown("---")
     if st.button("🗑️ Reset Database & Clear Old Datasets", use_container_width=True):
         try:
-            requests.post(f"{API_URL}/reset", timeout=10)
-        except Exception:
-            pass
-        st.session_state.messages = []
-        st.session_state.last_upload = None
-        st.success("Database and chat history cleared!")
-        st.rerun()
+            reset_res = api_request("POST", "/reset", admin=True, timeout=10)
+            reset_res.raise_for_status()
+        except Exception as exc:
+            st.error(f"Database reset failed: {exc}")
+        else:
+            st.session_state.messages = []
+            st.session_state.last_upload = None
+            _fetch_datasets_cached.clear()
+            st.success("Database and chat history cleared!")
+            st.rerun()
 
 
-# --- TABS: Chat Interface & Persistent Dataset Report ---
-tab_chat, tab_report = st.tabs(["💬 Chat Assistant", "📊 Dataset Report"])
+# --- TABS: Chat Interface, Interactive Dashboard, SQL Explorer, ML Intelligence, Dataset Report, Relationships, Analysis History & Activity Feed ---
+tab_chat, tab_dashboard, tab_sql, tab_ml, tab_report, tab_relations, tab_history, tab_activity = st.tabs([
+    "💬 Chat Assistant",
+    "📈 Interactive Dashboard",
+    "🧾 SQL Explorer",
+    "🧠 ML Intelligence",
+    "📊 Dataset Report",
+    "🔗 Table Relationships",
+    "🕒 Analysis History",
+    "📡 Activity Feed",
+])
 
 # Function to process user question
 def process_question(user_prompt: str) -> None:
@@ -274,8 +516,9 @@ def process_question(user_prompt: str) -> None:
 
     with st.spinner("Analyzing data & generating insights..."):
         try:
-            res = requests.post(
-                f"{API_URL}/query",
+            res = api_request(
+                "POST",
+                "/query",
                 json={"question": user_prompt, "history": history_payload},
                 timeout=180,
             )
@@ -294,6 +537,8 @@ def process_question(user_prompt: str) -> None:
                 "data_frame": df,
                 "chart": chart,
                 "key_insights": key_insights,
+                "final_sql": result.get("final_sql"),
+                "error": result.get("error"),
             }
             st.session_state.messages.append(assistant_msg)
 
@@ -324,17 +569,37 @@ with tab_chat:
                 "- *'What are the key statistical trends?'*"
             )
 
-    for msg in st.session_state.messages:
+    for idx_msg, msg in enumerate(st.session_state.messages):
         avatar = "👤" if msg["role"] == "user" else "🤖"
         with st.chat_message(msg["role"], avatar=avatar):
             st.markdown(msg["content"])
-            if "data_frame" in msg and msg["data_frame"] is not None:
-                render_safe_table(msg["data_frame"])
-            if "chart" in msg and msg["chart"]:
+            df = msg.get("data_frame")
+            if df is not None and not df.empty:
+                render_safe_table(df)
+                st.download_button(
+                    label="📥 Export Results CSV",
+                    data=df.to_csv(index=False),
+                    file_name=f"query_results_{idx_msg}.csv",
+                    mime="text/csv",
+                    key=f"chat_csv_{idx_msg}",
+                )
+            if "chart" in msg and msg["chart"] and df is not None and not df.empty:
                 chart = msg["chart"]
-                df = msg.get("data_frame")
-                if df is not None and chart.get("x") in df and chart.get("y") in df:
-                    st.plotly_chart(px.bar(df, x=chart["x"], y=chart["y"]), use_container_width=True)
+                if chart.get("x") in df.columns and (chart.get("y") in df.columns or chart.get("chart_type") == "histogram"):
+                    fig = render_plotly_chart(chart, df_override=df, key=f"chat_chart_{idx_msg}")
+                    if fig is not None:
+                        st.download_button(
+                            label="📥 Export Chart (HTML)",
+                            data=fig.to_html(full_html=True, include_plotlyjs="cdn"),
+                            file_name=f"chart_{idx_msg}.html",
+                            mime="text/html",
+                            key=f"chat_chart_dl_{idx_msg}",
+                        )
+            if msg.get("error"):
+                st.error(f"Execution error: {msg['error']}")
+            if msg.get("final_sql"):
+                with st.expander("🧾 Executed SQL", expanded=False):
+                    st.code(msg["final_sql"], language="sql")
             if "key_insights" in msg and msg["key_insights"]:
                 st.markdown("**💡 Key Insights:**")
                 for insight in msg["key_insights"]:
@@ -346,7 +611,486 @@ with tab_chat:
 
 
 # =============================================================================
-# TAB 2: Persistent Dataset Report
+# TAB 2: Interactive Analytics Dashboard & Hierarchical Drill-Down
+# =============================================================================
+with tab_dashboard:
+    from app.services.dashboard import compute_kpi_cards, detect_hierarchy
+
+    st.header("📈 Interactive Analytics Dashboard")
+    st.caption("Explore KPIs, filter by date and categories, cross-filter charts, drill down hierarchies, and export CSV/HTML.")
+
+    dash_datasets = []
+    try:
+        dash_datasets = [d["table_name"] for d in get_datasets_list()]
+    except Exception:
+        pass
+
+    if not dash_datasets:
+        st.info("ℹ️ Upload a dataset in the sidebar to launch the Interactive Dashboard.")
+    else:
+        if "dash_drill_filters" not in st.session_state:
+            st.session_state.dash_drill_filters = {}
+
+        d_c1, d_c2, d_c3 = st.columns([2, 2, 1])
+        with d_c1:
+            dash_table = st.selectbox("Dataset", options=dash_datasets, key="dash_table_select")
+        with d_c2:
+            # Fetch columns for metric & hierarchy selection
+            dash_cols: list[str] = []
+            try:
+                rep_r = api_request("GET", f"/datasets/{dash_table}/report", timeout=10)
+                if rep_r.ok:
+                    dash_cols = [c["name"] for c in rep_r.json().get("profile", {}).get("columns", [])]
+            except Exception:
+                pass
+            hierarchy = detect_hierarchy(dash_cols)
+            current_filters = dict(st.session_state.dash_drill_filters)
+            active_level = min(len(current_filters), len(hierarchy))
+            next_group_by = hierarchy[active_level] if active_level < len(hierarchy) else None
+            metric_options = [c for c in dash_cols if c not in hierarchy] or dash_cols
+            dash_metric = st.selectbox("Primary Metric", options=metric_options or ["count"], key="dash_metric_select")
+        with d_c3:
+            st.write("")
+            st.write("")
+            if st.button("🔄 Reset Dashboard", key="dash_reset_btn", use_container_width=True):
+                st.session_state.dash_drill_filters = {}
+                st.rerun()
+
+        # Breadcrumb & Up-One-Level controls
+        if current_filters:
+            crumbs = " > ".join(["All"] + [f"{k}: {v}" for k, v in current_filters.items()])
+            b_c1, b_c2 = st.columns([4, 1])
+            with b_c1:
+                st.markdown(f"**Drill-Down Path:** `{crumbs}`")
+            with b_c2:
+                if st.button("⬅️ Up One Level", key="dash_up_btn", use_container_width=True):
+                    last_key = list(current_filters.keys())[-1]
+                    current_filters.pop(last_key, None)
+                    st.session_state.dash_drill_filters = current_filters
+                    st.rerun()
+
+        # Execute validated drill-down query against DuckDB
+        drill_payload = None
+        try:
+            dd_res = api_request(
+                "POST",
+                "/query/drilldown",
+                json={
+                    "table_name": dash_table,
+                    "filters": current_filters,
+                    "group_by": next_group_by,
+                    "metric_col": dash_metric if dash_metric in dash_cols else None,
+                    "limit": 200,
+                },
+                timeout=20,
+            )
+            if dd_res.ok:
+                drill_payload = dd_res.json()
+        except Exception as exc:
+            st.error(f"Dashboard query failed: {exc}")
+
+        if drill_payload:
+            dd_df = pd.DataFrame(drill_payload.get("results", []))
+            if dd_df.empty:
+                st.warning("No records match the current filters.")
+            else:
+                # Date & Categorical Filters on the returned view
+                with st.expander("🎛️ Date & Categorical Filters", expanded=False):
+                    f_df = dd_df.copy()
+                    for col in f_df.columns:
+                        if pd.api.types.is_datetime64_any_dtype(f_df[col]) or "date" in col.lower():
+                            parsed_dates = pd.to_datetime(f_df[col], errors="coerce")
+                            if parsed_dates.notna().any():
+                                min_d, max_d = parsed_dates.min().date(), parsed_dates.max().date()
+                                picked = st.date_input(f"Filter {col}", value=(min_d, max_d), key=f"f_date_{col}")
+                                if isinstance(picked, (tuple, list)) and len(picked) == 2:
+                                    mask = (parsed_dates.dt.date >= picked[0]) & (parsed_dates.dt.date <= picked[1])
+                                    f_df = f_df[mask]
+                        elif f_df[col].dtype == object and 1 < f_df[col].nunique() <= 25:
+                            opts = sorted(f_df[col].dropna().astype(str).unique().tolist())
+                            chosen = st.multiselect(f"Filter {col}", options=opts, default=opts, key=f"f_cat_{col}")
+                            if chosen:
+                                f_df = f_df[f_df[col].astype(str).isin(chosen)]
+                    dd_df = f_df
+
+                # KPI Summary Cards
+                kpi_cards = compute_kpi_cards(dd_df)
+                if kpi_cards:
+                    k_cols = st.columns(len(kpi_cards))
+                    for idx, card in enumerate(kpi_cards):
+                        k_cols[idx].metric(card["label"], card["value"])
+
+                # Interactive Chart + Drill-down selector
+                chart_spec = drill_payload.get("chart")
+                if chart_spec and not dd_df.empty:
+                    alts = chart_spec.get("alternatives", ["bar", "line", "pie", "area"])
+                    chosen_type = st.selectbox("Chart Type", options=alts, index=0, key="dash_chart_type")
+                    chart_spec = {**chart_spec, "chart_type": chosen_type}
+                    fig = render_plotly_chart(chart_spec, df_override=dd_df, key="dash_main_chart", on_select="rerun")
+
+                    # Check Plotly click selection for drill-down
+                    sel_state = st.session_state.get("dash_main_chart", {})
+                    sel_points = sel_state.get("selection", {}).get("points", []) if isinstance(sel_state, dict) else []
+                    if sel_points and next_group_by:
+                        clicked_val = sel_points[0].get("x") or sel_points[0].get("label")
+                        if clicked_val is not None and current_filters.get(next_group_by) != clicked_val:
+                            current_filters[next_group_by] = clicked_val
+                            st.session_state.dash_drill_filters = current_filters
+                            st.rerun()
+
+                    if next_group_by and next_group_by in dd_df.columns:
+                        dd_choices = dd_df[next_group_by].dropna().astype(str).unique().tolist()
+                        dd_c1, dd_c2 = st.columns([3, 1])
+                        with dd_c1:
+                            selected_val = st.selectbox(
+                                f"Drill down into {next_group_by}",
+                                options=[""] + dd_choices,
+                                key="dash_dd_select",
+                            )
+                        with dd_c2:
+                            st.write("")
+                            st.write("")
+                            if selected_val and st.button("🔎 Drill Down", key="dash_dd_btn", use_container_width=True):
+                                current_filters[next_group_by] = selected_val
+                                st.session_state.dash_drill_filters = current_filters
+                                st.rerun()
+
+                render_safe_table(dd_df)
+
+                ex_c1, ex_c2 = st.columns(2)
+                with ex_c1:
+                    st.download_button(
+                        label="📥 Export Filtered Data (CSV)",
+                        data=dd_df.to_csv(index=False),
+                        file_name=f"{dash_table}_filtered.csv",
+                        mime="text/csv",
+                        use_container_width=True,
+                    )
+                with ex_c2:
+                    if chart_spec and "fig" in locals() and fig is not None:
+                        st.download_button(
+                            label="📥 Export Visualization (HTML)",
+                            data=fig.to_html(full_html=True, include_plotlyjs="cdn"),
+                            file_name=f"{dash_table}_chart.html",
+                            mime="text/html",
+                            use_container_width=True,
+                        )
+
+                with st.expander("🧾 Executed Drill-Down SQL", expanded=False):
+                    st.code(drill_payload.get("sql", ""), language="sql")
+
+
+# =============================================================================
+# TAB: SQL Explorer (Read-Only DuckDB Execution)
+# =============================================================================
+with tab_sql:
+    st.header("🧾 SQL Explorer")
+    st.caption("Execute validated read-only DuckDB SELECT/WITH queries directly against your loaded tables.")
+
+    sql_datasets = []
+    try:
+        sql_datasets = [d["table_name"] for d in get_datasets_list()]
+    except Exception:
+        pass
+
+    if not sql_datasets:
+        st.info("ℹ️ Upload a dataset in the sidebar to run SQL queries.")
+    else:
+        with st.expander("📚 Available Tables & Columns", expanded=False):
+            for tbl_name in sql_datasets:
+                try:
+                    rep_r = api_request("GET", f"/datasets/{tbl_name}/report", timeout=10)
+                    if rep_r.ok:
+                        cols_meta = rep_r.json().get("profile", {}).get("columns", [])
+                        cols_str = ", ".join(f"`{c['name']}` ({c.get('type', 'TEXT')})" for c in cols_meta)
+                        st.markdown(f"- **`{tbl_name}`**: {cols_str}")
+                except Exception:
+                    st.markdown(f"- **`{tbl_name}`**")
+
+        default_sql = f'SELECT * FROM "{sql_datasets[0]}" LIMIT 10;'
+        sql_input = st.text_area(
+            "SQL Query (SELECT / WITH only)",
+            value=st.session_state.get("sql_explorer_query", default_sql),
+            height=140,
+            key="sql_explorer_input",
+        )
+        run_col, _ = st.columns([1, 4])
+        with run_col:
+            run_sql_clicked = st.button("▶️ Execute SQL", key="sql_explorer_run_btn", use_container_width=True)
+
+        if run_sql_clicked:
+            st.session_state["sql_explorer_query"] = sql_input
+            if not sql_input.strip():
+                st.error("Please enter a SQL query.")
+            else:
+                try:
+                    sql_res = api_request("POST", "/sql", json={"sql": sql_input}, timeout=30)
+                    if sql_res.ok:
+                        st.session_state["sql_explorer_result"] = sql_res.json()
+                        st.session_state["sql_explorer_error"] = None
+                    else:
+                        detail = sql_res.json().get("detail", sql_res.text) if "application/json" in sql_res.headers.get("content-type", "") else sql_res.text
+                        st.session_state["sql_explorer_result"] = None
+                        st.session_state["sql_explorer_error"] = detail
+                except Exception as exc:
+                    st.session_state["sql_explorer_result"] = None
+                    st.session_state["sql_explorer_error"] = str(exc)
+
+        if st.session_state.get("sql_explorer_error"):
+            st.error(f"SQL Error: {st.session_state['sql_explorer_error']}")
+
+        sql_payload = st.session_state.get("sql_explorer_result")
+        if sql_payload:
+            st.success(
+                f"Executed in {sql_payload.get('elapsed_ms', 0):.1f} ms — "
+                f"{sql_payload.get('row_count', 0):,} row(s) returned."
+            )
+            sql_df = pd.DataFrame(sql_payload.get("results", []))
+            if not sql_df.empty:
+                render_safe_table(sql_df)
+                st.download_button(
+                    label="📥 Export SQL Results (CSV)",
+                    data=sql_df.to_csv(index=False),
+                    file_name="sql_query_results.csv",
+                    mime="text/csv",
+                    key="sql_explorer_csv_dl",
+                )
+            else:
+                st.info("Query executed successfully and returned 0 rows.")
+            with st.expander("🧾 Validated SQL Executed", expanded=False):
+                st.code(sql_payload.get("sql", ""), language="sql")
+
+
+# =============================================================================
+# TAB: ML Intelligence & Explainability
+# =============================================================================
+with tab_ml:
+    st.header("🧠 ML Intelligence & Explainability")
+    st.caption(
+        "Run backend ML workflows (Anomaly Detection with SHAP explanations, Forecasting, "
+        "Customer Segmentation, Churn Prediction, and Root Cause Analysis)."
+    )
+
+    ml_datasets = []
+    try:
+        ml_datasets = [d["table_name"] for d in get_datasets_list()]
+    except Exception:
+        pass
+
+    if not ml_datasets:
+        st.info("ℹ️ Upload a dataset in the sidebar to run ML analyses.")
+    else:
+        ml_table = st.selectbox("Select Dataset", options=ml_datasets, key="ml_table_select")
+        ml_cols_meta: list[dict[str, Any]] = []
+        try:
+            rep_r = api_request("GET", f"/datasets/{ml_table}/report", timeout=10)
+            if rep_r.ok:
+                ml_cols_meta = rep_r.json().get("profile", {}).get("columns", [])
+        except Exception:
+            pass
+
+        all_ml_cols = [c["name"] for c in ml_cols_meta]
+        numeric_ml_cols = [
+            c["name"] for c in ml_cols_meta
+            if any(t in str(c.get("type", "")).upper() for t in ("INT", "DOUBLE", "FLOAT", "DECIMAL", "NUMERIC", "BIGINT"))
+            and not c.get("is_candidate_id")
+            and not str(c["name"]).lower().endswith("_id")
+            and str(c["name"]).lower() != "id"
+        ] or all_ml_cols
+        date_ml_cols = [
+            c["name"] for c in ml_cols_meta
+            if any(t in str(c.get("type", "")).upper() for t in ("DATE", "TIME", "TIMESTAMP"))
+            or any(k in str(c["name"]).lower() for k in ("date", "time", "month", "year"))
+        ] or all_ml_cols
+
+        ml_sub_anom, ml_sub_fc, ml_sub_seg, ml_sub_churn, ml_sub_rca = st.tabs([
+            "🚨 Anomaly Detection (SHAP)",
+            "📈 Forecasting",
+            "👥 Customer Segmentation",
+            "📉 Churn Prediction",
+            "🔍 Root Cause Analysis",
+        ])
+
+        with ml_sub_anom:
+            st.caption("Uses IsolationForest + SHAP feature attribution (with statistical Z-score fallback).")
+            if st.button("Run Anomaly Detection", key=f"ml_run_anom_{ml_table}"):
+                try:
+                    r = api_request("POST", "/ml/analyze", json={"table_name": ml_table, "task": "anomaly"}, timeout=60)
+                    r.raise_for_status()
+                    st.session_state[f"ml_res_anom_{ml_table}"] = r.json()
+                except Exception as exc:
+                    st.error(f"Anomaly detection failed: {exc}")
+
+            anom_res = st.session_state.get(f"ml_res_anom_{ml_table}")
+            if anom_res:
+                c1, c2, c3, c4 = st.columns(4)
+                c1.metric("Has Anomaly", str(anom_res.get("has_anomaly", False)))
+                c2.metric("Anomaly Count", f"{anom_res.get('anomaly_count', 0):,}")
+                c3.metric("Affected Metric", str(anom_res.get("affected_metric") or "-"))
+                c4.metric("Method", str(anom_res.get("method") or "-"))
+                if anom_res.get("explanations"):
+                    st.subheader("SHAP / Feature Explanations")
+                    render_safe_table(pd.DataFrame(anom_res["explanations"]))
+                if anom_res.get("anomalies"):
+                    st.subheader("Flagged Anomalous Records")
+                    anom_df = pd.DataFrame(anom_res["anomalies"])
+                    render_safe_table(anom_df)
+                    affected = anom_res.get("affected_metric")
+                    if affected and affected in anom_df.columns:
+                        fig_anom = px.bar(
+                            anom_df.reset_index(),
+                            x="index",
+                            y=affected,
+                            title=f"Flagged Anomalies ({affected})",
+                        )
+                        st.plotly_chart(fig_anom, use_container_width=True, key=f"ml_anom_chart_{ml_table}")
+
+        with ml_sub_fc:
+            fc_c1, fc_c2, fc_c3 = st.columns(3)
+            with fc_c1:
+                fc_date_col = st.selectbox("Date Column", options=date_ml_cols or [""], key=f"ml_fc_date_{ml_table}")
+            with fc_c2:
+                fc_val_col = st.selectbox("Value Column", options=numeric_ml_cols or [""], key=f"ml_fc_val_{ml_table}")
+            with fc_c3:
+                fc_horizon = st.slider("Forecast Horizon (periods)", min_value=1, max_value=24, value=6, key=f"ml_fc_hz_{ml_table}")
+
+            if st.button("Run Forecast", key=f"ml_run_fc_{ml_table}"):
+                try:
+                    r = api_request(
+                        "POST",
+                        "/ml/analyze",
+                        json={
+                            "table_name": ml_table,
+                            "task": "forecast",
+                            "date_col": fc_date_col,
+                            "value_col": fc_val_col,
+                            "horizon": int(fc_horizon),
+                        },
+                        timeout=60,
+                    )
+                    r.raise_for_status()
+                    st.session_state[f"ml_res_fc_{ml_table}"] = r.json()
+                except Exception as exc:
+                    st.error(f"Forecasting failed: {exc}")
+
+            fc_res = st.session_state.get(f"ml_res_fc_{ml_table}")
+            if fc_res:
+                if fc_res.get("status") != "completed":
+                    st.warning(f"Forecast {fc_res.get('status', 'skipped')}: {fc_res.get('reason', 'Insufficient time-series periods.')}")
+                else:
+                    perf = fc_res.get("model_performance", {})
+                    p1, p2, p3 = st.columns(3)
+                    p1.metric("Train / Test Periods", f"{perf.get('train_periods', 0)} / {perf.get('test_periods', 0)}")
+                    p2.metric("MAE", f"{perf.get('mae', 0):.2f}")
+                    p3.metric("RMSE", f"{perf.get('rmse', 0):.2f}")
+                    fc_df = pd.DataFrame(fc_res.get("forecast", []))
+                    if not fc_df.empty:
+                        render_safe_table(fc_df)
+                        x_fc = "period" if "period" in fc_df.columns else fc_df.columns[0]
+                        y_fc = "predicted" if "predicted" in fc_df.columns else fc_df.columns[-1]
+                        st.plotly_chart(
+                            px.line(fc_df, x=x_fc, y=y_fc, title=f"Forecast: {fc_val_col}"),
+                            use_container_width=True,
+                            key=f"ml_fc_chart_{ml_table}",
+                        )
+
+        with ml_sub_seg:
+            if st.button("Run Segmentation", key=f"ml_run_seg_{ml_table}"):
+                try:
+                    r = api_request("POST", "/ml/analyze", json={"table_name": ml_table, "task": "segment"}, timeout=60)
+                    r.raise_for_status()
+                    st.session_state[f"ml_res_seg_{ml_table}"] = r.json()
+                except Exception as exc:
+                    st.error(f"Segmentation failed: {exc}")
+
+            seg_res = st.session_state.get(f"ml_res_seg_{ml_table}")
+            if seg_res:
+                if seg_res.get("status") != "completed":
+                    st.warning(f"Segmentation {seg_res.get('status', 'skipped')}: {seg_res.get('reason', 'Insufficient numeric features or rows.')}")
+                else:
+                    s1, s2 = st.columns(2)
+                    s1.metric("Clusters", str(seg_res.get("n_clusters", 0)))
+                    s2.metric("Silhouette Score", f"{seg_res.get('silhouette_score', 0):.3f}")
+                    prof_df = pd.DataFrame(seg_res.get("cluster_profiles", []))
+                    if not prof_df.empty:
+                        render_safe_table(prof_df)
+                        if "cluster" in prof_df.columns and "size" in prof_df.columns:
+                            st.plotly_chart(
+                                px.bar(prof_df, x="cluster", y="size", title="Cluster Sizes"),
+                                use_container_width=True,
+                                key=f"ml_seg_chart_{ml_table}",
+                            )
+
+        with ml_sub_churn:
+            churn_target = st.selectbox(
+                "Target Column (optional, auto-detected if omitted)",
+                options=["(auto-detect)"] + all_ml_cols,
+                key=f"ml_churn_target_{ml_table}",
+            )
+            if st.button("Run Churn Prediction", key=f"ml_run_churn_{ml_table}"):
+                payload: dict[str, Any] = {"table_name": ml_table, "task": "churn"}
+                if churn_target != "(auto-detect)":
+                    payload["target_col"] = churn_target
+                try:
+                    r = api_request("POST", "/ml/analyze", json=payload, timeout=60)
+                    r.raise_for_status()
+                    st.session_state[f"ml_res_churn_{ml_table}"] = r.json()
+                except Exception as exc:
+                    st.error(f"Churn prediction failed: {exc}")
+
+            churn_res = st.session_state.get(f"ml_res_churn_{ml_table}")
+            if churn_res:
+                if churn_res.get("status") != "completed":
+                    st.warning(f"Churn prediction {churn_res.get('status', 'skipped')}: {churn_res.get('reason', 'No binary churn target found.')}")
+                else:
+                    ch1, ch2 = st.columns(2)
+                    ch1.metric("ROC AUC", f"{churn_res.get('roc_auc', 0):.3f}")
+                    ch2.metric("Accuracy", f"{churn_res.get('accuracy', 0):.3f}")
+                    fi = churn_res.get("feature_importances", [])
+                    if fi:
+                        fi_df = pd.DataFrame(fi)
+                        render_safe_table(fi_df)
+                        if "feature" in fi_df.columns and "importance" in fi_df.columns:
+                            st.plotly_chart(
+                                px.bar(fi_df, x="feature", y="importance", title="Churn Feature Importances"),
+                                use_container_width=True,
+                                key=f"ml_churn_chart_{ml_table}",
+                            )
+
+        with ml_sub_rca:
+            rc_c1, rc_c2 = st.columns(2)
+            with rc_c1:
+                rca_val_col = st.selectbox("Metric Column", options=numeric_ml_cols or [""], key=f"ml_rca_val_{ml_table}")
+            with rc_c2:
+                rca_date_col = st.selectbox("Date Column (optional)", options=["(none)"] + date_ml_cols, key=f"ml_rca_date_{ml_table}")
+            if st.button("Run Root Cause Analysis", key=f"ml_run_rca_{ml_table}"):
+                payload = {"table_name": ml_table, "task": "root_cause", "value_col": rca_val_col}
+                if rca_date_col != "(none)":
+                    payload["date_col"] = rca_date_col
+                try:
+                    r = api_request("POST", "/ml/analyze", json=payload, timeout=60)
+                    r.raise_for_status()
+                    st.session_state[f"ml_res_rca_{ml_table}"] = r.json()
+                except Exception as exc:
+                    st.error(f"Root cause analysis failed: {exc}")
+
+            rca_res = st.session_state.get(f"ml_res_rca_{ml_table}")
+            if rca_res:
+                st.write(rca_res.get("summary", ""))
+                drivers = rca_res.get("top_drivers", [])
+                if drivers:
+                    drv_df = pd.DataFrame(drivers)
+                    render_safe_table(drv_df)
+                    if "dimension" in drv_df.columns and "impact" in drv_df.columns:
+                        st.plotly_chart(
+                            px.bar(drv_df, x="dimension", y="impact", title=f"Root Cause Drivers for {rca_val_col}"),
+                            use_container_width=True,
+                            key=f"ml_rca_chart_{ml_table}",
+                        )
+
+
+# =============================================================================
+# TAB 3: Persistent Dataset Report
 # =============================================================================
 with tab_report:
     st.header("📊 Persistent Dataset Report")
@@ -355,9 +1099,7 @@ with tab_report:
     # Fetch available datasets from API
     datasets_list = []
     try:
-        d_res = requests.get(f"{API_URL}/datasets", timeout=10)
-        if d_res.ok:
-            datasets_list = d_res.json()
+        datasets_list = get_datasets_list()
     except Exception:
         pass
 
@@ -365,28 +1107,51 @@ with tab_report:
         st.info("ℹ️ No dataset loaded yet. Please upload a dataset using the sidebar to view its comprehensive report.")
     else:
         table_names = [d["table_name"] for d in datasets_list] if datasets_list else []
-        default_tbl = st.session_state.last_upload["table"] if st.session_state.last_upload else (table_names[0] if table_names else "")
+        upload_state = st.session_state.last_upload or {}
+        upload_table_names = (
+            upload_state.get("tables", [])
+            if isinstance(upload_state.get("tables", []), list)
+            else []
+        )
+        if upload_state.get("table"):
+            upload_table_names.append(upload_state["table"])
+        available_table_names = list(dict.fromkeys(table_names + upload_table_names))
+        default_tbl = available_table_names[0] if available_table_names else ""
 
-        selected_table = st.selectbox("Select Dataset Table", options=table_names or [default_tbl], index=0 if default_tbl in table_names else 0)
+        selected_table = st.selectbox(
+            "Select Dataset Table",
+            options=available_table_names or [default_tbl],
+            index=0,
+        )
 
         if selected_table:
             report_data = None
             try:
-                r_res = requests.get(f"{API_URL}/datasets/{selected_table}/report", timeout=15)
+                r_res = api_request("GET", f"/datasets/{selected_table}/report", timeout=15)
                 if r_res.ok:
                     report_data = r_res.json()
             except Exception as exc:
                 st.caption(f"Note: API report query: {exc}")
 
-            # Fallback to last_upload state if API returned None
-            if not report_data and st.session_state.last_upload and st.session_state.last_upload.get("table") == selected_table:
-                report_data = st.session_state.last_upload.get("report")
+            # Fallback to the upload response while the API report list catches up.
+            if not report_data:
+                if upload_state.get("table") == selected_table:
+                    report_data = upload_state.get("report")
+                else:
+                    uploaded_reports = upload_state.get("uploaded", [])
+                    for uploaded_item in uploaded_reports:
+                        if uploaded_item.get("table") == selected_table:
+                            report_data = uploaded_item.get("report")
+                            break
 
             if not report_data:
                 st.warning(f"⚠️ Report for `{selected_table}` is currently being assembled or was not found.")
                 if st.button("🔄 Generate Report for This Table", key=f"gen_rep_{selected_table}", use_container_width=True):
                     st.rerun()
             else:
+                render_dataset_health(report_data)
+                st.markdown("---")
+
                 q_info = report_data.get("quality", {})
                 d_info = report_data.get("domain", {})
                 prof_info = report_data.get("profile", {})
@@ -415,7 +1180,7 @@ with tab_report:
                 if active_secs:
                     st.markdown("---")
                     st.subheader("📊 In-Depth Statistical Findings & Charts")
-                    for sec in active_secs:
+                    for sec_idx, sec in enumerate(active_secs):
                         s_title = sec.get("section_title", "Analysis Finding")
                         with st.expander(s_title, expanded=False):
                             st.write(sec.get("content", ""))
@@ -423,8 +1188,8 @@ with tab_report:
                             if tbl_data:
                                 df_tbl = pd.DataFrame(tbl_data) if isinstance(tbl_data, list) else tbl_data
                                 render_safe_table(df_tbl)
-                            for chart in sec.get("charts", []):
-                                render_plotly_chart(chart)
+                            for chart_idx, chart in enumerate(sec.get("charts", [])):
+                                render_plotly_chart(chart, key=f"report_{selected_table}_sec_{sec_idx}_chart_{chart_idx}")
                             if sec.get("insight"):
                                 st.caption(f"💡 {sec['insight']}")
 
@@ -526,7 +1291,7 @@ with tab_report:
 
                 html_report_content = None
                 try:
-                    html_res = requests.get(f"{API_URL}/datasets/{selected_table}/report.html", timeout=15)
+                    html_res = api_request("GET", f"/datasets/{selected_table}/report.html", timeout=15)
                     if html_res.ok and html_res.text.strip():
                         html_report_content = html_res.text
                 except Exception:
@@ -561,3 +1326,528 @@ with tab_report:
                         mime="application/json",
                         use_container_width=True,
                     )
+
+                # Section 8: Dataset Version History & Comparison
+                st.markdown("---")
+                st.subheader("🧬 Dataset Version History & Comparison")
+                versions_list: list[dict[str, Any]] = []
+                try:
+                    v_res = api_request("GET", f"/datasets/{selected_table}/versions", timeout=10)
+                    if v_res.ok:
+                        versions_list = v_res.json()
+                except Exception:
+                    pass
+
+                if not versions_list:
+                    st.info("No persisted versions found for this dataset yet.")
+                else:
+                    render_safe_table(pd.DataFrame(versions_list))
+                    ver_nums = [int(v["version"]) for v in versions_list if "version" in v]
+                    if len(ver_nums) >= 2:
+                        vc1, vc2, vc3 = st.columns([1, 1, 1])
+                        with vc1:
+                            from_v = st.selectbox("From Version", options=ver_nums, index=len(ver_nums) - 2, key=f"ver_from_{selected_table}")
+                        with vc2:
+                            to_v = st.selectbox("To Version", options=ver_nums, index=len(ver_nums) - 1, key=f"ver_to_{selected_table}")
+                        with vc3:
+                            st.write("")
+                            st.write("")
+                            if st.button("🔍 Compare Versions", key=f"ver_cmp_btn_{selected_table}", use_container_width=True):
+                                try:
+                                    cmp_res = api_request(
+                                        "GET",
+                                        f"/datasets/{selected_table}/compare",
+                                        params={"from_version": from_v, "to_version": to_v},
+                                        timeout=20,
+                                    )
+                                    if cmp_res.ok:
+                                        st.session_state[f"ver_cmp_res_{selected_table}"] = cmp_res.json()
+                                    else:
+                                        st.error(f"Comparison failed: {cmp_res.text}")
+                                except Exception as exc:
+                                    st.error(f"Comparison failed: {exc}")
+
+                        cmp_data = st.session_state.get(f"ver_cmp_res_{selected_table}")
+                        if cmp_data:
+                            st.json(cmp_data)
+                    else:
+                        st.caption("Upload a newer version of this dataset to compare schema, row, KPI, and quality changes.")
+
+                    try:
+                        hist_cmp_res = api_request("GET", f"/datasets/{selected_table}/comparisons", params={"limit": 10}, timeout=10)
+                        if hist_cmp_res.ok and hist_cmp_res.json():
+                            with st.expander("Past Version Comparisons", expanded=False):
+                                render_safe_table(pd.DataFrame(hist_cmp_res.json()))
+                    except Exception:
+                        pass
+
+# =============================================================================
+# TAB 3: Cross-Table Relationships & Joins
+# =============================================================================
+with tab_relations:
+    st.header("🔗 Cross-Table Relationships & Join Management")
+    st.caption("Automatically detected foreign keys and relationships across workspace tables (matches name similarity, type compatibility, and >=90% value overlap).")
+
+    # Action bar: re-scan and counts
+    c_btn, c_stat = st.columns([1, 3])
+    with c_btn:
+        if st.button("🔄 Re-Scan Relationships", use_container_width=True):
+            try:
+                detect_resp = api_request("POST", "/relationships/detect", timeout=30)
+                if detect_resp.ok:
+                    st.success("Scanned tables for relationships!")
+                    st.rerun()
+            except Exception as e:
+                st.error(f"Detection failed: {e}")
+
+    # Fetch relationships
+    relationships = []
+    try:
+        r_resp = api_request("GET", "/relationships", timeout=10)
+        if r_resp.ok:
+            relationships = r_resp.json()
+    except Exception:
+        pass
+
+    with c_stat:
+        confirmed_count = sum(1 for r in relationships if r.get("status") == "confirmed")
+        suggested_count = sum(1 for r in relationships if r.get("status") == "suggested")
+        st.write(f"**Total Relationships:** {len(relationships)} | **Confirmed:** {confirmed_count} | **Suggested:** {suggested_count}")
+
+    st.markdown("---")
+
+    if not relationships:
+        st.info("ℹ️ No relationships detected yet. Upload two or more related tables (e.g., customers and orders) to automatically detect foreign keys.")
+    else:
+        # Relationship Graph Visualization
+        try:
+            import math
+            import plotly.graph_objects as go
+
+            nodes = sorted({r["from_table"] for r in relationships} | {r["to_table"] for r in relationships})
+            pos = {
+                n: (math.cos(2 * math.pi * i / max(len(nodes), 1)), math.sin(2 * math.pi * i / max(len(nodes), 1)))
+                for i, n in enumerate(nodes)
+            }
+            fig_rel = go.Figure()
+            for r in relationships:
+                x0, y0 = pos[r["from_table"]]
+                x1, y1 = pos[r["to_table"]]
+                st_str = str(r.get("status", "suggested")).lower()
+                edge_color = "#10b981" if st_str == "confirmed" else ("#ef4444" if st_str == "rejected" else "#f59e0b")
+                fig_rel.add_trace(go.Scatter(
+                    x=[x0, x1],
+                    y=[y0, y1],
+                    mode="lines",
+                    line=dict(width=2, color=edge_color),
+                    hoverinfo="text",
+                    text=f"{r['from_table']}.{r['from_column']} -> {r['to_table']}.{r['to_column']} ({st_str})",
+                    showlegend=False,
+                ))
+            fig_rel.add_trace(go.Scatter(
+                x=[pos[n][0] for n in nodes],
+                y=[pos[n][1] for n in nodes],
+                mode="markers+text",
+                text=nodes,
+                textposition="top center",
+                marker=dict(size=22, color="#3b82f6"),
+                showlegend=False,
+            ))
+            fig_rel.update_layout(
+                title="Table Relationship Graph",
+                height=300,
+                margin=dict(l=20, r=20, t=40, b=20),
+                xaxis=dict(visible=False),
+                yaxis=dict(visible=False),
+            )
+            st.plotly_chart(fig_rel, use_container_width=True, key="relationships_network_graph")
+        except Exception:
+            pass
+
+        st.subheader("📋 Detected & Confirmed Relationships")
+        for rel in relationships:
+            rel_id = rel["id"]
+            status = rel.get("status", "suggested").lower()
+            confidence = float(rel.get("confidence", 1.0)) * 100
+            overlap = float(rel.get("overlap_ratio", 1.0)) * 100
+            cardinality = rel.get("cardinality", "many-to-one")
+
+            if status == "confirmed":
+                status_badge = "🟢 CONFIRMED"
+                bg_color = "#1e2d24"
+                border_color = "#10b981"
+            elif status == "rejected":
+                status_badge = "🔴 REJECTED"
+                bg_color = "#2d1e1e"
+                border_color = "#ef4444"
+            else:
+                status_badge = "🟡 SUGGESTED"
+                bg_color = "#2d261e"
+                border_color = "#f59e0b"
+
+            r_col1, r_col2, r_col3 = st.columns([3, 1, 1])
+            with r_col1:
+                st.markdown(
+                    f"""
+                    <div style="background-color: {bg_color}; border-left: 4px solid {border_color}; padding: 12px; border-radius: 6px; margin-bottom: 8px;">
+                        <strong><code>{rel['from_table']}.{rel['from_column']}</code> ➔ <code>{rel['to_table']}.{rel['to_column']}</code></strong><br>
+                        <span style="font-size: 0.9em; color: #94a3b8;">
+                            Type: <strong>{cardinality}</strong> | Value Overlap: <strong>{overlap:.0f}%</strong> | Confidence: <strong>{confidence:.0f}%</strong> | Status: <strong>{status_badge}</strong>
+                        </span>
+                    </div>
+                    """,
+                    unsafe_allow_html=True,
+                )
+
+            with r_col2:
+                if status != "confirmed":
+                    if st.button("✅ Confirm", key=f"conf_{rel_id}", use_container_width=True):
+                        try:
+                            api_request("POST", f"/relationships/{rel_id}/confirm", timeout=10)
+                            st.rerun()
+                        except Exception as e:
+                            st.error(f"Failed to confirm: {e}")
+                else:
+                    if st.button("❌ Reject", key=f"rej_{rel_id}", use_container_width=True):
+                        try:
+                            api_request("POST", f"/relationships/{rel_id}/reject", timeout=10)
+                            st.rerun()
+                        except Exception as e:
+                            st.error(f"Failed to reject: {e}")
+
+            with r_col3:
+                if st.button("🗑️ Delete", key=f"del_{rel_id}", use_container_width=True):
+                    try:
+                        del_rel_res = api_request("DELETE", f"/relationships/{rel_id}", admin=True, timeout=10)
+                        del_rel_res.raise_for_status()
+                        st.rerun()
+                    except Exception as e:
+                        st.error(f"Failed to delete: {e}")
+
+    # Section to manually define or edit a relationship
+    st.markdown("---")
+    with st.expander("➕ Add or Edit Custom Relationship", expanded=False):
+        all_dataset_tables = []
+        try:
+            all_dataset_tables = [d["table_name"] for d in get_datasets_list()]
+        except Exception:
+            pass
+
+        if len(all_dataset_tables) < 2:
+            st.caption("Upload at least two tables to manually connect relationships.")
+        else:
+            with st.form("custom_rel_form"):
+                f_c1, f_c2 = st.columns(2)
+                with f_c1:
+                    src_tbl = st.selectbox("From (Child) Table", options=all_dataset_tables, index=0)
+                    src_col = st.text_input("From Column (e.g. customer_id)", "")
+                with f_c2:
+                    tgt_tbl = st.selectbox("To (Parent) Table", options=[t for t in all_dataset_tables if t != src_tbl], index=0)
+                    tgt_col = st.text_input("To Column (e.g. customer_id)", "")
+
+                cardinality_choice = st.selectbox("Cardinality", ["many-to-one", "one-to-one", "many-to-many"])
+                submitted = st.form_submit_button("Save Relationship", use_container_width=True)
+
+                if submitted:
+                    if not src_col.strip() or not tgt_col.strip():
+                        st.error("Please specify both from and to columns.")
+                    else:
+                        payload = {
+                            "from_table": src_tbl,
+                            "from_column": src_col.strip(),
+                            "to_table": tgt_tbl,
+                            "to_column": tgt_col.strip(),
+                            "cardinality": cardinality_choice,
+                            "confidence": 1.0,
+                            "overlap_ratio": 1.0,
+                            "status": "confirmed",
+                        }
+                        try:
+                            save_resp = api_request("POST", "/relationships", json=payload, timeout=10)
+                            if save_resp.ok:
+                                st.success("Custom relationship saved!")
+                                st.rerun()
+                            else:
+                                st.error(f"Failed to save: {save_resp.text}")
+                        except Exception as e:
+                            st.error(f"Save error: {e}")
+
+
+# =============================================================================
+# TAB 4: Persistent Analysis History
+# =============================================================================
+with tab_history:
+    st.header("🕒 Persistent Analysis History")
+    st.caption("Browse, search, reopen, and manage past analyses stored persistently in DuckDB.")
+
+    h_col1, h_col2 = st.columns([4, 1])
+    with h_col1:
+        history_search = st.text_input("Search previous questions, SQL, or tables", value="", key="history_search_input")
+    with h_col2:
+        st.write("")
+        st.write("")
+        if st.button("🔄 Refresh", key="refresh_history_btn", use_container_width=True):
+            st.rerun()
+
+    history_items: list[dict[str, Any]] = []
+    try:
+        endpoint = "/history/search" if history_search.strip() else "/history"
+        params = {"q": history_search.strip(), "limit": 50} if history_search.strip() else {"limit": 50}
+        h_res = api_request("GET", endpoint, params=params, timeout=10)
+        if h_res.ok:
+            history_items = h_res.json()
+    except Exception as exc:
+        st.warning(f"Could not load analysis history: {exc}")
+
+    if not history_items:
+        st.info("ℹ️ No saved analyses found. Ask a question in the Chat Assistant to record an analysis.")
+    else:
+        for idx_hist, item in enumerate(history_items):
+            aid = item.get("analysis_id", "")
+            q_text = item.get("question", "(No question)")
+            tbl = item.get("table_name") or "unknown"
+            ver = item.get("dataset_version", 1)
+            status = item.get("status", "success")
+            ts = str(item.get("executed_at", ""))[:19].replace("T", " ")
+            status_icon = "🟢" if status == "success" else "🔴"
+
+            with st.expander(f"{status_icon} {q_text}  |  `{tbl}` (v{ver})  •  {ts}", expanded=False):
+                st.markdown(item.get("answer") or "_No answer recorded._")
+
+                if item.get("key_insights"):
+                    st.markdown("**💡 Key Insights:**")
+                    for ins in item["key_insights"]:
+                        st.markdown(f"- {ins}")
+
+                if item.get("generated_sql"):
+                    st.markdown("**🧾 Generated SQL:**")
+                    st.code(item["generated_sql"], language="sql")
+
+                if item.get("sql_explanation"):
+                    st.markdown("**🔍 SQL Explanation:**")
+                    st.markdown(item["sql_explanation"])
+
+                snap_rows = item.get("result_snapshot") or []
+                snap_df = pd.DataFrame(snap_rows) if snap_rows else None
+                if snap_df is not None and not snap_df.empty:
+                    st.markdown(f"**📋 Result Snapshot ({item.get('row_count', len(snap_df)):,} rows):**")
+                    render_safe_table(snap_df)
+                    chart_cfg = item.get("chart")
+                    if isinstance(chart_cfg, dict) and chart_cfg.get("x") in snap_df and chart_cfg.get("y") in snap_df:
+                        render_plotly_chart(chart_cfg, df_override=snap_df, key=f"history_chart_{aid}_{idx_hist}")
+
+                act1, act2 = st.columns([1, 1])
+                with act1:
+                    if st.button("💬 Reopen in Chat", key=f"reopen_{aid}", use_container_width=True):
+                        st.session_state.messages.append({"role": "user", "content": q_text})
+                        st.session_state.messages.append({
+                            "role": "assistant",
+                            "content": item.get("answer") or "Loaded from history.",
+                            "data_frame": snap_df,
+                            "chart": item.get("chart"),
+                            "key_insights": item.get("key_insights") or [],
+                        })
+                        st.success("Analysis reopened in the Chat Assistant tab!")
+                with act2:
+                    if st.button("🗑️ Delete Analysis", key=f"del_hist_{aid}", use_container_width=True):
+                        try:
+                            del_res = api_request("DELETE", f"/history/{aid}", admin=True, timeout=10)
+                            if del_res.ok:
+                                st.rerun()
+                            else:
+                                st.error(f"Delete failed: {del_res.text}")
+                        except Exception as exc:
+                            st.error(f"Delete failed: {exc}")
+
+
+# =============================================================================
+# TAB 6: Real-Time Monitoring & Activity Feed
+# =============================================================================
+with tab_activity:
+    import streamlit.components.v1 as components
+
+    st.header("📡 Real-Time Monitoring & Activity Feed")
+    st.caption("Live WebSocket event stream and partial-refresh monitoring feed (no full-page reload required).")
+
+    if os.getenv("DATAPILOT_API_KEY", "").strip():
+        st.info("🔒 API authentication is enabled. Live events are streamed securely via the server-side activity feed below without exposing API credentials to the browser.")
+    else:
+        ws_url = API_URL.replace("https://", "wss://").replace("http://", "ws://") + "/ws/events"
+        components.html(
+            f"""
+        <div style="font-family: sans-serif; background: #1e222d; color: #e0e6ed; border: 1px solid #2a2f3d; border-radius: 10px; padding: 12px;">
+            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
+                <strong>⚡ Live WebSocket Stream</strong>
+                <span id="ws-status" style="font-size:12px; color:#f59e0b;">Connecting...</span>
+            </div>
+            <div id="ws-events" style="max-height:180px; overflow-y:auto; font-size:13px;"></div>
+        </div>
+        <script>
+        (function() {{
+            const statusEl = document.getElementById("ws-status");
+            const listEl = document.getElementById("ws-events");
+            let retryMs = 1000;
+            function renderEvent(ev) {{
+                const row = document.createElement("div");
+                row.style.cssText = "padding:6px 8px; margin-bottom:4px; border-left:3px solid " +
+                    (ev.severity === "warning" || ev.severity === "critical" ? "#f59e0b" : "#10b981") +
+                    "; background:#262a36; border-radius:4px;";
+                const tag = document.createElement("strong");
+                tag.textContent = "[" + (ev.event_type || "event") + "] ";
+                const titleNode = document.createTextNode(String(ev.title || ""));
+                const tsSpan = document.createElement("span");
+                tsSpan.style.cssText = "color:#94a3b8;font-size:11px;";
+                tsSpan.textContent = " (" + String(ev.created_at || "").slice(0, 19) + ")";
+                const br = document.createElement("br");
+                const msgSpan = document.createElement("span");
+                msgSpan.style.color = "#cbd5e1";
+                msgSpan.textContent = String(ev.message || "");
+                row.append(tag, titleNode, tsSpan, br, msgSpan);
+                listEl.prepend(row);
+                while (listEl.children.length > 15) listEl.removeChild(listEl.lastChild);
+            }}
+            function connect() {{
+                const ws = new WebSocket("{ws_url}");
+                ws.onopen = () => {{
+                    statusEl.textContent = "🟢 Connected";
+                    statusEl.style.color = "#10b981";
+                    retryMs = 1000;
+                }};
+                ws.onmessage = (msg) => {{
+                    const data = JSON.parse(msg.data);
+                    if (data.type === "snapshot" && Array.isArray(data.events)) {{
+                        listEl.innerHTML = "";
+                        data.events.slice().reverse().forEach(renderEvent);
+                    }} else if (data.type === "event" && data.event) {{
+                        renderEvent(data.event);
+                    }}
+                }};
+                ws.onclose = () => {{
+                    statusEl.textContent = "🟡 Reconnecting...";
+                    statusEl.style.color = "#f59e0b";
+                    setTimeout(connect, retryMs);
+                    retryMs = Math.min(retryMs * 2, 10000);
+                }};
+            }}
+            connect();
+        }})();
+        </script>
+        """,
+            height=240,
+        )
+
+    ev_c1, ev_c2 = st.columns([3, 1])
+    with ev_c1:
+        ev_filter = st.selectbox(
+            "Filter Event Type",
+            options=[
+                "All",
+                "dataset_uploaded",
+                "new_data_ingested",
+                "dataset_updated",
+                "analysis_completed",
+                "anomaly_detected",
+                "kpi_threshold_breached",
+                "automated_report_generated",
+            ],
+            key="activity_event_filter",
+        )
+    with ev_c2:
+        st.write("")
+        st.write("")
+        if st.button("🔄 Check Updates", key="check_updates_btn", use_container_width=True):
+            try:
+                chk_res = api_request("POST", "/events/check-updates", timeout=10)
+                if chk_res.ok:
+                    cnt = len(chk_res.json().get("events_emitted", []))
+                    st.success(f"Checked updates ({cnt} event(s) emitted).")
+            except Exception as exc:
+                st.error(f"Update check failed: {exc}")
+
+    @st.fragment(run_every=5)
+    def render_live_activity_fragment() -> None:
+        try:
+            params: dict[str, Any] = {"limit": 30}
+            if ev_filter != "All":
+                params["event_type"] = ev_filter
+            res = api_request("GET", "/events", params=params, timeout=5)
+            events = res.json() if res.ok else []
+        except Exception:
+            events = []
+
+        if not events:
+            st.info("No activity events recorded yet.")
+            return
+
+        for ev in events:
+            sev = ev.get("severity", "info")
+            icon = "⚠️" if sev in ("warning", "critical") else "✅"
+            ts = str(ev.get("created_at", ""))[:19].replace("T", " ")
+            st.markdown(f"{icon} **`{ev.get('event_type')}`** — {ev.get('title')}  \n{ev.get('message')} · _{ts}_")
+
+    render_live_activity_fragment()
+
+    with st.expander("🚨 Register KPI Threshold Rule", expanded=False):
+        with st.form("kpi_threshold_form"):
+            t_tbl = st.text_input("Table Name", "")
+            t_met = st.text_input("Metric Column", "")
+            t_op = st.selectbox("Operator", [">", ">=", "<", "<="])
+            t_val = st.number_input("Threshold Value", value=100.0)
+            if st.form_submit_button("Save Threshold Rule"):
+                if t_tbl.strip() and t_met.strip():
+                    try:
+                        r = api_request(
+                            "POST",
+                            "/events/thresholds",
+                            json={"table_name": t_tbl.strip(), "metric": t_met.strip(), "operator": t_op, "threshold": float(t_val)},
+                            timeout=10,
+                        )
+                        if r.ok:
+                            st.success("Threshold rule registered!")
+                    except Exception as exc:
+                        st.error(f"Failed to register rule: {exc}")
+
+    with st.expander("🤖 Automation Monitors & Schedules", expanded=False):
+        auto_c1, auto_c2 = st.columns(2)
+        with auto_c1:
+            st.subheader("KPI Monitors")
+            if st.button("▶️ Evaluate Monitors Now", key="eval_monitors_btn"):
+                try:
+                    ev_m = api_request("POST", "/automation/monitors/evaluate", timeout=20)
+                    if ev_m.ok:
+                        st.success("Monitors evaluated.")
+                except Exception as exc:
+                    st.error(f"Evaluation failed: {exc}")
+            try:
+                m_res = api_request("GET", "/automation/monitors", timeout=10)
+                if m_res.ok and m_res.json():
+                    render_safe_table(pd.DataFrame(m_res.json()))
+                else:
+                    st.caption("No KPI monitors configured.")
+            except Exception:
+                pass
+            try:
+                inv_res = api_request("GET", "/automation/investigations", params={"limit": 10}, timeout=10)
+                if inv_res.ok and inv_res.json():
+                    st.markdown("**Recent Investigations**")
+                    render_safe_table(pd.DataFrame(inv_res.json()))
+            except Exception:
+                pass
+
+        with auto_c2:
+            st.subheader("Scheduled Reports")
+            try:
+                s_res = api_request("GET", "/automation/schedules", timeout=10)
+                if s_res.ok and s_res.json():
+                    render_safe_table(pd.DataFrame(s_res.json()))
+                else:
+                    st.caption("No scheduled reports configured.")
+            except Exception:
+                pass
+            try:
+                sr_res = api_request("GET", "/automation/schedules/runs", params={"limit": 10}, timeout=10)
+                if sr_res.ok and sr_res.json():
+                    st.markdown("**Recent Schedule Runs**")
+                    render_safe_table(pd.DataFrame(sr_res.json()))
+            except Exception:
+                pass

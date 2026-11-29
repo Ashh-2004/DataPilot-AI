@@ -3,13 +3,24 @@
 import json
 import logging
 import re
+import threading
 from pathlib import Path
 from typing import Any
 
 import duckdb
+import openpyxl
 import pandas as pd
+import pyarrow
 
 from app.services.cleaning import CleaningResult, clean_dataset, sanitize_table_name
+from app.services.relationship_detector import (
+    delete_relationship as rel_delete,
+    detect_relationships as rel_detect,
+    ensure_relationships_table,
+    get_relationships as rel_get,
+    save_relationship as rel_save,
+    update_relationship_status as rel_update_status,
+)
 from app.services.schema_profile import all_tables_prompt_text, build_schema_profile
 from app.services.sql_guardrails import (
     QUERY_TIMEOUT_SECONDS,
@@ -47,6 +58,13 @@ class DuckDBTool:
         self.database_path = database_path
         self.last_cleaning_report: dict[str, Any] = {}
         self.last_dataset_report: dict[str, Any] = {}
+        # Schema profile cache: {table_name: (row_count, profile_text)}
+        # Invalidated when tables are uploaded or reset.
+        self._schema_profile_cache: dict[str, tuple[int, str]] = {}
+        # Column map cache: {table_name: [col_names]} — invalidated on upload/reset
+        self._column_map_cache: dict[str, list[str]] | None = None
+        # User tables cache
+        self._user_tables_cache: list[str] | None = None
         self._ensure_metadata_tables()
 
     # ------------------------------------------------------------------
@@ -57,7 +75,7 @@ class DuckDBTool:
         return duckdb.connect(self.database_path)
 
     def _ensure_metadata_tables(self) -> None:
-        """Create metadata tables for cleaning reports, column mappings, and dataset reports if missing."""
+        """Create metadata tables for cleaning reports, column mappings, dataset reports, and relationships if missing."""
         with self._connect() as conn:
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS _cleaning_reports (
@@ -82,6 +100,28 @@ class DuckDBTool:
                     PRIMARY KEY (table_name, version)
                 )
             """)
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS _analysis_history (
+                    analysis_id VARCHAR PRIMARY KEY,
+                    table_name VARCHAR,
+                    dataset_version INTEGER,
+                    question VARCHAR,
+                    generated_sql VARCHAR,
+                    executed_at TIMESTAMP DEFAULT current_timestamp,
+                    status VARCHAR,
+                    error VARCHAR,
+                    row_count INTEGER,
+                    columns JSON,
+                    result_snapshot JSON,
+                    chart JSON,
+                    answer VARCHAR,
+                    key_insights JSON,
+                    recommendations JSON,
+                    limitations JSON,
+                    sql_explanation VARCHAR
+                )
+            """)
+            ensure_relationships_table(conn)
 
     # ------------------------------------------------------------------
     # Table listing
@@ -93,24 +133,35 @@ class DuckDBTool:
             all_tables = [row[0] for row in conn.execute("SHOW TABLES").fetchall()]
         return [t for t in all_tables if not t.startswith("_")]
 
-    def list_user_tables(self) -> list[str]:
-        """Return user tables excluding __raw backup tables, ordered with most recent first."""
+    def list_user_tables(self, force_refresh: bool = False) -> list[str]:
+        """Return user tables excluding __raw and __vN snapshot tables, ordered with most recent first.
+        Result is cached in-memory and refreshed only when force_refresh=True or after upload/reset.
+        """
+        if self._user_tables_cache is not None and not force_refresh:
+            return self._user_tables_cache
+
+        def _is_user_tbl(t: str) -> bool:
+            return not t.startswith("_") and not t.endswith("__raw") and "__v" not in t
+
         with self._connect() as conn:
             try:
                 rows = conn.execute(
                     "SELECT table_name FROM _cleaning_reports ORDER BY created_at DESC"
                 ).fetchall()
-                recent_tables = [r[0] for r in rows if not r[0].startswith("_") and not r[0].endswith("__raw")]
+                recent_tables = [r[0] for r in rows if _is_user_tbl(r[0])]
                 all_tables = [row[0] for row in conn.execute("SHOW TABLES").fetchall()]
-                user_tables = [t for t in all_tables if not t.startswith("_") and not t.endswith("__raw")]
+                user_tables = [t for t in all_tables if _is_user_tbl(t)]
                 ordered = [t for t in recent_tables if t in user_tables]
                 for t in user_tables:
                     if t not in ordered:
                         ordered.append(t)
+                self._user_tables_cache = ordered
                 return ordered
             except Exception:
                 all_tables = [row[0] for row in conn.execute("SHOW TABLES").fetchall()]
-                return [t for t in all_tables if not t.startswith("_") and not t.endswith("__raw")]
+                result = [t for t in all_tables if _is_user_tbl(t)]
+                self._user_tables_cache = result
+                return result
 
     def reset_database(self) -> None:
         """Drop all user tables and clear metadata to reset DuckDB completely."""
@@ -122,29 +173,46 @@ class DuckDBTool:
                 conn.execute("DELETE FROM _cleaning_reports")
                 conn.execute("DELETE FROM _column_mappings")
                 conn.execute("DELETE FROM _dataset_reports")
+                conn.execute("DELETE FROM _table_relationships")
             except Exception:
                 pass
         self.last_cleaning_report = {}
         self.last_dataset_report = {}
+        self._invalidate_caches()
+
+    def _invalidate_caches(self) -> None:
+        """Clear all in-memory schema and profile caches after a table change."""
+        self._schema_profile_cache.clear()
+        self._column_map_cache = None
+        self._user_tables_cache = None
 
     # ------------------------------------------------------------------
     # Read-only query execution
     # ------------------------------------------------------------------
 
-    def execute_read_only(self, sql: str) -> list[dict[str, Any]]:
-        """Execute one validated read-only query and return JSON-compatible records."""
-        validated_sql = validate_sql(sql)
-        with duckdb.connect(self.database_path, read_only=True) as connection:
-            frame = connection.execute(validated_sql).fetchdf()
+    def execute_read_only(self, sql: str, timeout_seconds: float | None = None) -> list[dict[str, Any]]:
+        """Execute one validated read-only query with timeout enforcement and return JSON-compatible records."""
+        table_cols = self.get_table_columns_map()
+        validated_sql = validate_sql(sql, table_columns=table_cols)
+        timeout = timeout_seconds if timeout_seconds is not None else QUERY_TIMEOUT_SECONDS
+        with duckdb.connect(self.database_path) as connection:
+            timer = threading.Timer(timeout, connection.interrupt)
+            timer.daemon = True
+            timer.start()
+            try:
+                frame = connection.execute(validated_sql).fetchdf()
+            finally:
+                timer.cancel()
         return frame_to_serializable_records(frame)
 
     def explain_query(self, sql: str) -> str | None:
         """Run EXPLAIN to pre-validate SQL. Returns error message or None."""
+        table_cols = self.get_table_columns_map()
         try:
-            clean_sql = validate_sql(sql)
+            clean_sql = validate_sql(sql, table_columns=table_cols)
         except SQLValidationError as exc:
             return str(exc)
-        with duckdb.connect(self.database_path, read_only=True) as connection:
+        with duckdb.connect(self.database_path) as connection:
             return explain_sql(clean_sql, connection)
 
     # ------------------------------------------------------------------
@@ -198,6 +266,7 @@ class DuckDBTool:
             table_name, len(result.cleaned_df), len(original_frame),
             result.report.get("quality_score", 0),
         )
+        self._invalidate_caches()
         return len(result.cleaned_df)
 
     def generate_and_save_dataset_report(
@@ -212,7 +281,7 @@ class DuckDBTool:
 
         profile = build_schema_profile(self.database_path, table_name)
 
-        with duckdb.connect(self.database_path, read_only=True) as conn:
+        with duckdb.connect(self.database_path) as conn:
             sample_df = conn.execute(f'SELECT * FROM "{table_name}" LIMIT 5').fetchdf()
             sample_rows = frame_to_serializable_records(sample_df)
 
@@ -358,7 +427,9 @@ class DuckDBTool:
 
     def get_all_dataset_summaries(self) -> list[dict[str, Any]]:
         """Return list of all loaded datasets with latest version and report summary (instant non-blocking)."""
-        user_tables = self.list_user_tables()
+        # API uploads write directly to DuckDB, so they bypass load_dataset's
+        # normal cache invalidation path.
+        user_tables = self.list_user_tables(force_refresh=True)
         summaries: list[dict[str, Any]] = []
         with self._connect() as conn:
             for tbl in user_tables:
@@ -398,17 +469,10 @@ class DuckDBTool:
 
     @staticmethod
     def _read_file(file_path: str, suffix: str) -> pd.DataFrame:
-        """Read a file into a DataFrame based on its suffix."""
-        if suffix == ".csv":
-            return pd.read_csv(file_path)
-        elif suffix == ".json":
-            return pd.read_json(file_path)
-        elif suffix in (".xlsx", ".xls"):
-            return pd.read_excel(file_path)
-        elif suffix == ".parquet":
-            return pd.read_parquet(file_path)
-        else:
-            raise ValueError(f"Unsupported file type: {suffix}")
+        """Read a file into a DataFrame using the unified ingestion module."""
+        from app.services.ingestion import load_tabular_file
+
+        return load_tabular_file(file_path, filename=f"upload{suffix}", enforce_limits=False).df
 
     def _save_metadata(self, table_name: str, result: CleaningResult) -> None:
         """Persist cleaning report and column mapping to DuckDB metadata tables."""
@@ -430,12 +494,113 @@ class DuckDBTool:
             LOGGER.warning("Failed to persist metadata for %s", table_name, exc_info=True)
 
     # ------------------------------------------------------------------
-    # Schema context for LLM prompts
+    # Schema context & relationships for LLM prompts
     # ------------------------------------------------------------------
 
+    def get_relationships(self, status: str | None = None) -> list[dict[str, Any]]:
+        """Retrieve detected table relationships from metadata table."""
+        return rel_get(self.database_path, status=status)
+
+    def detect_relationships(self, auto_persist: bool = True) -> list[dict[str, Any]]:
+        """Run cross-table relationship detection across all user tables."""
+        return rel_detect(self.database_path, auto_persist=auto_persist)
+
+    def update_relationship_status(self, rel_id: str, status: str) -> bool:
+        """Update status of a relationship ('confirmed', 'suggested', 'rejected')."""
+        return rel_update_status(self.database_path, rel_id, status)
+
+    def save_relationship(self, rel: dict[str, Any]) -> None:
+        """Save a new or edited relationship."""
+        rel_save(self.database_path, rel)
+
+    def delete_relationship(self, rel_id: str) -> bool:
+        """Delete a relationship by ID."""
+        return rel_delete(self.database_path, rel_id)
+
+    def relationships_prompt_text(self, status: str = "confirmed") -> str:
+        """Render confirmed relationships for LLM prompt injection."""
+        rels = self.get_relationships(status=status)
+        if not rels:
+            return "Confirmed Table Relationships:\nNo confirmed table relationships."
+        lines = ["Confirmed Table Relationships (Foreign Keys & Joins):"]
+        for r in rels:
+            lines.append(
+                f"- \"{r['from_table']}\".\"{r['from_column']}\" -> \"{r['to_table']}\".\"{r['to_column']}\" "
+                f"({r.get('cardinality', 'many-to-one')}, {float(r.get('overlap_ratio', 1.0)) * 100:.0f}% overlap, "
+                f"confidence: {float(r.get('confidence', 1.0)):.2f}) [{r.get('status', 'confirmed').upper()}]"
+            )
+        return "\n".join(lines)
+
     def schema_context(self) -> str:
-        """Return a rich schema profile for all user tables."""
-        return all_tables_prompt_text(self.database_path, exclude_raw=True)
+        """Return a rich schema profile and confirmed relationships for all user tables.
+        Profiles are cached per-table keyed by (table_name, row_count) so repeated queries
+        do not re-run all the profiling SQL.
+        """
+        from app.services.schema_profile import build_schema_profile, profile_to_prompt_text
+
+        # API uploads write directly to DuckDB, so they bypass load_dataset's
+        # normal cache invalidation path.
+        user_tables = self.list_user_tables(force_refresh=True)
+        if not user_tables:
+            return "No tables are loaded."
+
+        profile_parts: list[str] = []
+        row_counts: dict[str, int] = {}
+        with duckdb.connect(self.database_path) as conn:
+            for table in user_tables:
+                if table.startswith("_") or table.endswith("__raw"):
+                    continue
+                try:
+                    row_counts[table] = conn.execute(f'SELECT COUNT(*) FROM "{table}"').fetchone()[0]
+                except Exception:
+                    LOGGER.warning("Failed to count rows for table %s in schema_context", table, exc_info=True)
+
+        for table, row_count in row_counts.items():
+            try:
+                cached = self._schema_profile_cache.get(table)
+                if cached is not None and cached[0] == row_count:
+                    profile_parts.append(cached[1])
+                    continue
+                # Cache miss: build profile and store it
+                profile = build_schema_profile(self.database_path, table)
+                text = profile_to_prompt_text(profile)
+                self._schema_profile_cache[table] = (row_count, text)
+                profile_parts.append(text)
+            except Exception:
+                LOGGER.warning("Failed to profile table %s for schema_context", table, exc_info=True)
+
+        schema_text = "\n\n".join(profile_parts) if profile_parts else "No tables are loaded."
+        rel_text = self.relationships_prompt_text(status="confirmed")
+        return f"{schema_text}\n\n{rel_text}"
+
+    def get_table_columns_map(self, force_refresh: bool = False) -> dict[str, list[str]]:
+        """Return map of {table_name: [column_names]} for all user tables. Cached in-memory."""
+        if self._column_map_cache is not None and not force_refresh:
+            return self._column_map_cache
+
+        table_cols: dict[str, list[str]] = {}
+        with self._connect() as conn:
+            for tbl in self.list_user_tables():
+                try:
+                    cols = conn.execute(f'DESCRIBE "{tbl}"').fetchall()
+                    table_cols[tbl] = [r[0] for r in cols]
+                except Exception:
+                    pass
+        self._column_map_cache = table_cols
+        return table_cols
+
+    def get_table_row_counts(self, tables: list[str] | None = None) -> dict[str, int]:
+        """Return row counts for specified user tables."""
+        target_tables = tables or self.list_user_tables()
+        counts: dict[str, int] = {}
+        with self._connect() as conn:
+            for tbl in target_tables:
+                try:
+                    c = conn.execute(f'SELECT COUNT(*) FROM "{tbl}"').fetchone()[0]
+                    counts[tbl] = int(c)
+                except Exception:
+                    counts[tbl] = 0
+        return counts
 
     def get_column_mapping(self, table_name: str) -> dict[str, str]:
         """Retrieve the raw->clean column mapping for a table."""
@@ -467,7 +632,7 @@ class DuckDBTool:
         """Return bounded metadata and a sample for conversational dataset walkthroughs."""
         tables = self.list_user_tables()
         overview: dict[str, Any] = {"tables": []}
-        with duckdb.connect(self.database_path, read_only=True) as connection:
+        with duckdb.connect(self.database_path) as connection:
             for table in tables:
                 try:
                     profile = build_schema_profile(self.database_path, table)
@@ -483,3 +648,154 @@ class DuckDBTool:
                 except Exception:
                     LOGGER.warning("Failed to build overview for %s", table, exc_info=True)
         return overview
+
+    # ------------------------------------------------------------------
+    # Persistent Analysis History CRUD
+    # ------------------------------------------------------------------
+
+    def save_analysis_history(self, record: dict[str, Any]) -> dict[str, Any]:
+        """Persist an analysis execution record to _analysis_history."""
+        import uuid
+
+        self._ensure_metadata_tables()
+        analysis_id = str(record.get("analysis_id") or uuid.uuid4().hex)
+        table_name = str(record.get("table_name") or "")
+        dataset_version = record.get("dataset_version")
+        if dataset_version is None and table_name:
+            try:
+                with self._connect() as conn:
+                    row = conn.execute(
+                        "SELECT COALESCE(MAX(version), 1) FROM _dataset_reports WHERE table_name = ?",
+                        [table_name],
+                    ).fetchone()
+                    dataset_version = int(row[0]) if row else 1
+            except Exception:
+                dataset_version = 1
+        dataset_version = int(dataset_version or 1)
+
+        snapshot = list(record.get("result_snapshot") or [])[:200]
+        columns = list(record.get("columns") or [])
+        row_count = int(record.get("row_count") if record.get("row_count") is not None else len(snapshot))
+        status = str(record.get("status") or ("failed" if record.get("error") else "success"))
+
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO _analysis_history (
+                    analysis_id, table_name, dataset_version, question, generated_sql,
+                    executed_at, status, error, row_count, columns, result_snapshot,
+                    chart, answer, key_insights, recommendations, limitations, sql_explanation
+                ) VALUES (?, ?, ?, ?, ?, current_timestamp, ?, ?, ?, ?::JSON, ?::JSON, ?::JSON, ?, ?::JSON, ?::JSON, ?::JSON, ?)
+                """,
+                [
+                    analysis_id,
+                    table_name,
+                    dataset_version,
+                    str(record.get("question") or ""),
+                    str(record.get("generated_sql") or ""),
+                    status,
+                    record.get("error"),
+                    row_count,
+                    json.dumps(columns, default=str),
+                    json.dumps(snapshot, default=str),
+                    json.dumps(record.get("chart"), default=str) if record.get("chart") is not None else "null",
+                    str(record.get("answer") or ""),
+                    json.dumps(list(record.get("key_insights") or []), default=str),
+                    json.dumps(list(record.get("recommendations") or []), default=str),
+                    json.dumps(list(record.get("limitations") or []), default=str),
+                    record.get("sql_explanation"),
+                ],
+            )
+
+        return self.get_analysis_history(analysis_id) or {
+            "analysis_id": analysis_id,
+            "table_name": table_name,
+            "dataset_version": dataset_version,
+            "question": str(record.get("question") or ""),
+            "generated_sql": str(record.get("generated_sql") or ""),
+            "status": status,
+        }
+
+    @staticmethod
+    def _decode_history_row(row: tuple[Any, ...]) -> dict[str, Any]:
+        cols = [
+            "analysis_id", "table_name", "dataset_version", "question", "generated_sql",
+            "executed_at", "status", "error", "row_count", "columns", "result_snapshot",
+            "chart", "answer", "key_insights", "recommendations", "limitations", "sql_explanation",
+        ]
+        rec = dict(zip(cols, row))
+        if hasattr(rec.get("executed_at"), "isoformat"):
+            rec["executed_at"] = rec["executed_at"].isoformat()
+        for json_field, default in (
+            ("columns", []),
+            ("result_snapshot", []),
+            ("chart", None),
+            ("key_insights", []),
+            ("recommendations", []),
+            ("limitations", []),
+        ):
+            val = rec.get(json_field)
+            if isinstance(val, str):
+                try:
+                    rec[json_field] = json.loads(val)
+                except Exception:
+                    rec[json_field] = default
+            elif val is None:
+                rec[json_field] = default
+        return rec
+
+    def list_analysis_history(
+        self,
+        limit: int = 50,
+        offset: int = 0,
+        table_name: str | None = None,
+        search: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """List or search persisted analysis history records ordered by most recent first."""
+        self._ensure_metadata_tables()
+        query = (
+            "SELECT analysis_id, table_name, dataset_version, question, generated_sql, "
+            "executed_at, status, error, row_count, columns, result_snapshot, "
+            "chart, answer, key_insights, recommendations, limitations, sql_explanation "
+            "FROM _analysis_history WHERE 1=1"
+        )
+        params: list[Any] = []
+        if table_name:
+            query += " AND LOWER(table_name) = LOWER(?)"
+            params.append(table_name)
+        if search and search.strip():
+            pat = f"%{search.strip().lower()}%"
+            query += " AND (LOWER(question) LIKE ? OR LOWER(generated_sql) LIKE ? OR LOWER(answer) LIKE ? OR LOWER(table_name) LIKE ?)"
+            params.extend([pat, pat, pat, pat])
+        query += " ORDER BY executed_at DESC LIMIT ? OFFSET ?"
+        params.extend([int(limit), int(offset)])
+
+        with duckdb.connect(self.database_path) as conn:
+            rows = conn.execute(query, params).fetchall()
+        return [self._decode_history_row(r) for r in rows]
+
+    def get_analysis_history(self, analysis_id: str) -> dict[str, Any] | None:
+        """Retrieve a single analysis history record by analysis_id."""
+        self._ensure_metadata_tables()
+        with duckdb.connect(self.database_path) as conn:
+            row = conn.execute(
+                "SELECT analysis_id, table_name, dataset_version, question, generated_sql, "
+                "executed_at, status, error, row_count, columns, result_snapshot, "
+                "chart, answer, key_insights, recommendations, limitations, sql_explanation "
+                "FROM _analysis_history WHERE analysis_id = ?",
+                [analysis_id],
+            ).fetchone()
+        return self._decode_history_row(row) if row else None
+
+    def delete_analysis_history(self, analysis_id: str) -> bool:
+        """Delete an analysis history record by analysis_id. Returns True if a row existed."""
+        self._ensure_metadata_tables()
+        with self._connect() as conn:
+            existing = conn.execute(
+                "SELECT 1 FROM _analysis_history WHERE analysis_id = ?",
+                [analysis_id],
+            ).fetchone()
+            if not existing:
+                return False
+            conn.execute("DELETE FROM _analysis_history WHERE analysis_id = ?", [analysis_id])
+            return True

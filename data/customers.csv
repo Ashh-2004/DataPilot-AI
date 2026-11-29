@@ -1,0 +1,51 @@
+customer_id,first_name,last_name,email,city,state,signup_date
+CUST_001,User1,LastName1,user1@example.com,San Antonio,TX,2024-01-01
+CUST_002,User2,LastName2,user2@example.com,Houston,TX,2024-01-04
+CUST_003,User3,LastName3,user3@example.com,San Diego,CA,2024-01-07
+CUST_004,User4,LastName4,user4@example.com,Phoenix,AZ,2024-01-10
+CUST_005,User5,LastName5,user5@example.com,San Antonio,TX,2024-01-13
+CUST_006,User6,LastName6,user6@example.com,San Jose,CA,2024-01-16
+CUST_007,User7,LastName7,user7@example.com,Chicago,IL,2024-01-19
+CUST_008,User8,LastName8,user8@example.com,San Antonio,TX,2024-01-22
+CUST_009,User9,LastName9,user9@example.com,San Diego,CA,2024-01-25
+CUST_010,User10,LastName10,user10@example.com,Phoenix,AZ,2024-01-28
+CUST_011,User11,LastName11,user11@example.com,Houston,TX,2024-01-31
+CUST_012,User12,LastName12,user12@example.com,San Diego,CA,2024-02-03
+CUST_013,User13,LastName13,user13@example.com,San Diego,CA,2024-02-06
+CUST_014,User14,LastName14,user14@example.com,Chicago,IL,2024-02-09
+CUST_015,User15,LastName15,user15@example.com,Philadelphia,PA,2024-02-12
+CUST_016,User16,LastName16,user16@example.com,Phoenix,AZ,2024-02-15
+CUST_017,User17,LastName17,user17@example.com,Los Angeles,CA,2024-02-18
+CUST_018,User18,LastName18,user18@example.com,San Diego,CA,2024-02-21
+CUST_019,User19,LastName19,user19@example.com,Philadelphia,PA,2024-02-24
+CUST_020,User20,LastName20,user20@example.com,Los Angeles,CA,2024-02-27
+CUST_021,User21,LastName21,user21@example.com,Phoenix,AZ,2024-03-01
+CUST_022,User22,LastName22,user22@example.com,New York,NY,2024-03-04
+CUST_023,User23,LastName23,user23@example.com,San Jose,CA,2024-03-07
+CUST_024,User24,LastName24,user24@example.com,Philadelphia,PA,2024-03-10
+CUST_025,User25,LastName25,user25@example.com,Dallas,TX,2024-03-13
+CUST_026,User26,LastName26,user26@example.com,New York,NY,2024-03-16
+CUST_027,User27,LastName27,user27@example.com,San Jose,CA,2024-03-19
+CUST_028,User28,LastName28,user28@example.com,Chicago,IL,2024-03-22
+CUST_029,User29,LastName29,user29@example.com,San Antonio,TX,2024-03-25
+CUST_030,User30,LastName30,user30@example.com,Houston,TX,2024-03-28
+CUST_031,User31,LastName31,user31@example.com,Dallas,TX,2024-03-31
+CUST_032,User32,LastName32,user32@example.com,Chicago,IL,2024-04-03
+CUST_033,User33,LastName33,user33@example.com,Phoenix,AZ,2024-04-06
+CUST_034,User34,LastName34,user34@example.com,Chicago,IL,2024-04-09
+CUST_035,User35,LastName35,user35@example.com,San Antonio,TX,2024-04-12
+CUST_036,User36,LastName36,user36@example.com,Phoenix,AZ,2024-04-15
+CUST_037,User37,LastName37,user37@example.com,Dallas,TX,2024-04-18
+CUST_038,User38,LastName38,user38@example.com,San Antonio,TX,2024-04-21
+CUST_039,User39,LastName39,user39@example.com,Los Angeles,CA,2024-04-24
+CUST_040,User40,LastName40,user40@example.com,Houston,TX,2024-04-27
+CUST_041,User41,LastName41,user41@example.com,Dallas,TX,2024-04-30
+CUST_042,User42,LastName42,user42@example.com,Los Angeles,CA,2024-05-03
+CUST_043,User43,LastName43,user43@example.com,San Jose,CA,2024-05-06
+CUST_044,User44,LastName44,user44@example.com,Dallas,TX,2024-05-09
+CUST_045,User45,LastName45,user45@example.com,San Jose,CA,2024-05-12
+CUST_046,User46,LastName46,user46@example.com,Phoenix,AZ,2024-05-15
+CUST_047,User47,LastName47,user47@example.com,Los Angeles,CA,2024-05-18
+CUST_048,User48,LastName48,user48@example.com,Houston,TX,2024-05-21
+CUST_049,User49,LastName49,user49@example.com,San Antonio,TX,2024-05-24
+CUST_050,User50,LastName50,user50@example.com,San Diego,CA,2024-05-27

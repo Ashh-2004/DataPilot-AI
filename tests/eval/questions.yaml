@@ -258,3 +258,57 @@ datasets:
       - text: "What domain does this dataset belong to and what questions can I ask?"
         category: dataset_overview
         answerable: true
+
+  ecommerce_multitable:
+    tables:
+      - customers
+      - orders
+      - products
+      - payments
+    questions:
+      # joins: 2-table (orders + customers)
+      - text: "What is the total revenue by customer city?"
+        category: joins
+        answerable: true
+      - text: "Who are the top 5 customers by total spending?"
+        category: joins
+        answerable: true
+      - text: "How many orders were placed by customers in New York?"
+        category: joins
+        answerable: true
+      # joins: 2-table (orders + products)
+      - text: "Which product category generated the highest total revenue?"
+        category: joins
+        answerable: true
+      - text: "What are the top 3 best-selling products by sales amount?"
+        category: joins
+        answerable: true
+      - text: "Average quantity ordered for products in Electronics."
+        category: joins
+        answerable: true
+      # joins: 2-table (orders + payments)
+      - text: "What is the total revenue for orders paid via credit card?"
+        category: joins
+        answerable: true
+      - text: "How many successful payments were made for orders?"
+        category: joins
+        answerable: true
+      # joins: 3-table (customers + orders + products)
+      - text: "Which customers purchased products in the Electronics category?"
+        category: joins
+        answerable: true
+      - text: "Total sales per customer and product name."
+        category: joins
+        answerable: true
+      # comparisons across joined tables
+      - text: "Compare total revenue between customers in California and New York."
+        category: comparisons
+        answerable: true
+      # unanswerable join question
+      - text: "What is the customer satisfaction score for delivered orders?"
+        category: unanswerable
+        answerable: false
+      - text: "What is our average warehouse delivery time?"
+        category: unanswerable
+        answerable: false
+

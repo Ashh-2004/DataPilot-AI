@@ -50,9 +50,11 @@ def clean_dataset(df: pd.DataFrame, source_name: str) -> CleaningResult:
         Contains the cleaned DataFrame, column mapping, report, and warnings.
     """
     warnings: list[str] = []
+    audit_trail: list[dict[str, Any]] = []
     original_shape = df.shape
     original_columns = list(df.columns)
     nulls_before = {str(k): int(v) for k, v in df.isnull().sum().to_dict().items()}
+    nulls_before_total = int(sum(nulls_before.values()))
     dupes_before = int(df.duplicated().sum())
 
     # --- Step 1: Attempt databroom cleaning --------------------------------
@@ -71,11 +73,27 @@ def clean_dataset(df: pd.DataFrame, source_name: str) -> CleaningResult:
             if before and after and before != after:
                 warnings.append(f"{entry.get('function', 'databroom')}: shape {before} -> {after}")
         databroom_success = True
+        audit_trail.append({
+            "step": "databroom_clean",
+            "action": "Standardized formatting via databroom",
+            "rows_before": original_shape[0],
+            "rows_after": len(intermediate_df),
+            "columns_affected": original_shape[1],
+            "detail": f"Shape {original_shape} -> {intermediate_df.shape}",
+        })
         LOGGER.info("databroom cleaning succeeded for %s", source_name)
     except Exception as exc:
         LOGGER.warning("databroom failed for %s (%s); falling back to pandas cleaner", source_name, exc)
         warnings.append(f"databroom cleaning failed ({exc}); used pandas fallback cleaner.")
         intermediate_df = df.copy()
+        audit_trail.append({
+            "step": "pandas_fallback_init",
+            "action": "Fallback to pandas cleaner",
+            "rows_before": original_shape[0],
+            "rows_after": len(intermediate_df),
+            "columns_affected": original_shape[1],
+            "detail": str(exc),
+        })
 
     # --- Step 2: Safety check on row dropping ------------------------------
     rows_dropped_so_far = len(df) - len(intermediate_df)
@@ -90,6 +108,14 @@ def clean_dataset(df: pd.DataFrame, source_name: str) -> CleaningResult:
         )
         # Restore rows from original df
         intermediate_df = df.copy()
+        audit_trail.append({
+            "step": "safety_row_drop_guard",
+            "action": "Restored rows exceeding 20% drop threshold",
+            "rows_before": original_shape[0],
+            "rows_after": len(intermediate_df),
+            "columns_affected": 0,
+            "detail": f"Prevented dropping {rows_dropped_so_far}/{len(df)} rows",
+        })
 
     # --- Step 3: Normalize and sanitize column names cleanly ---------------
     # Build clean snake_case column names from original df to maintain 1:1 mapping
@@ -144,16 +170,46 @@ def clean_dataset(df: pd.DataFrame, source_name: str) -> CleaningResult:
 
     # --- Step 5: Post-clean row & whitespace hygiene -----------------------
     # Strip whitespace from text columns
-    for col in cleaned_df.select_dtypes(include=["object", "string"]).columns:
+    text_cols_stripped = list(cleaned_df.select_dtypes(include=["object", "string"]).columns)
+    for col in text_cols_stripped:
         cleaned_df[col] = cleaned_df[col].map(lambda x: x.strip() if isinstance(x, str) else x)
+    if text_cols_stripped:
+        audit_trail.append({
+            "step": "whitespace_trim",
+            "action": "Trimmed leading/trailing whitespace from text columns",
+            "rows_before": len(cleaned_df),
+            "rows_after": len(cleaned_df),
+            "columns_affected": len(text_cols_stripped),
+            "detail": ", ".join(text_cols_stripped[:10]),
+        })
 
     # Drop completely empty rows (all null or whitespace)
+    pre_empty_rows = len(cleaned_df)
     cleaned_df = cleaned_df.dropna(how="all").reset_index(drop=True)
+    empty_rows_removed = pre_empty_rows - len(cleaned_df)
+    if empty_rows_removed > 0:
+        audit_trail.append({
+            "step": "drop_empty_rows",
+            "action": "Removed completely empty rows",
+            "rows_before": pre_empty_rows,
+            "rows_after": len(cleaned_df),
+            "columns_affected": 0,
+            "detail": f"Removed {empty_rows_removed} empty row(s)",
+        })
 
     # Drop exact duplicate rows
     dupes_pre_dedupe = len(cleaned_df)
     cleaned_df = cleaned_df.drop_duplicates().reset_index(drop=True)
     duplicates_removed = dupes_pre_dedupe - len(cleaned_df)
+    if duplicates_removed > 0:
+        audit_trail.append({
+            "step": "drop_duplicates",
+            "action": "Removed exact duplicate rows",
+            "rows_before": dupes_pre_dedupe,
+            "rows_after": len(cleaned_df),
+            "columns_affected": 0,
+            "detail": f"Removed {duplicates_removed} duplicate row(s)",
+        })
 
     # Drop completely empty columns
     empty_cols_dropped = []
@@ -161,32 +217,89 @@ def clean_dataset(df: pd.DataFrame, source_name: str) -> CleaningResult:
         if cleaned_df[col].dropna().empty:
             cleaned_df.drop(columns=[col], inplace=True)
             empty_cols_dropped.append(col)
+    if empty_cols_dropped:
+        audit_trail.append({
+            "step": "drop_empty_columns",
+            "action": "Removed 100% empty columns",
+            "rows_before": len(cleaned_df),
+            "rows_after": len(cleaned_df),
+            "columns_affected": len(empty_cols_dropped),
+            "detail": ", ".join(empty_cols_dropped),
+        })
 
     # --- Step 6: Post-clean type inference ---------------------------------
-    cleaned_df = _infer_types(cleaned_df)
+    cleaned_df, type_conversions = _infer_types_with_audit(cleaned_df)
+    if type_conversions:
+        audit_trail.append({
+            "step": "type_inference",
+            "action": "Inferred native boolean, datetime, and numeric types",
+            "rows_before": len(cleaned_df),
+            "rows_after": len(cleaned_df),
+            "columns_affected": len(type_conversions),
+            "detail": "; ".join(f"{tc['column']}: {tc['from_type']} -> {tc['to_type']}" for tc in type_conversions[:10]),
+        })
 
     # --- Step 7: Metrics & Report ------------------------------------------
     nulls_after = {str(k): int(v) for k, v in cleaned_df.isnull().sum().to_dict().items()}
+    nulls_after_total = int(sum(nulls_after.values()))
     raw_score, raw_issues = compute_quality_score_and_issues(df)
     clean_score, clean_issues = compute_quality_score_and_issues(cleaned_df)
+
+    all_issues = raw_issues if raw_issues else clean_issues
+    suggestions = list(dict.fromkeys(
+        str(iss["suggestion"]) for iss in all_issues if iss.get("suggestion")
+    ))
+
+    renamed_cols = {k: v for k, v in col_mapping.items() if k != v}
+    if renamed_cols:
+        audit_trail.append({
+            "step": "column_name_sanitization",
+            "action": "Normalized column names to snake_case",
+            "rows_before": original_shape[0],
+            "rows_after": len(cleaned_df),
+            "columns_affected": len(renamed_cols),
+            "detail": f"Renamed {len(renamed_cols)} column(s)",
+        })
 
     report: dict[str, Any] = {
         "source_name": source_name,
         "rows_before": original_shape[0],
         "rows_after": len(cleaned_df),
+        "rows_removed": max(0, original_shape[0] - len(cleaned_df)),
         "columns_before": original_shape[1],
         "columns_after": len(cleaned_df.columns),
         "duplicates_removed": max(duplicates_removed, dupes_before),
+        "empty_rows_removed": empty_rows_removed,
         "empty_columns_dropped": empty_cols_dropped,
         "nulls_per_column_before": nulls_before,
         "nulls_per_column_after": nulls_after,
-        "columns_renamed": {k: v for k, v in col_mapping.items() if k != v},
+        "nulls_before_total": nulls_before_total,
+        "nulls_after_total": nulls_after_total,
+        "columns_renamed": renamed_cols,
+        "type_conversions": type_conversions,
         "operations": _describe_operations(databroom_success, warnings),
+        "audit_trail": audit_trail,
         "raw_score": raw_score,
         "clean_score": clean_score,
+        "score_delta": clean_score - raw_score,
         "quality_score": clean_score,  # backward compatibility
-        "issues": raw_issues if raw_issues else clean_issues,
+        "issues": all_issues,
         "clean_issues": clean_issues,
+        "suggestions": suggestions,
+        "raw_vs_clean": {
+            "rows_before": original_shape[0],
+            "rows_after": len(cleaned_df),
+            "rows_removed": max(0, original_shape[0] - len(cleaned_df)),
+            "columns_before": original_shape[1],
+            "columns_after": len(cleaned_df.columns),
+            "columns_dropped": max(0, original_shape[1] - len(cleaned_df.columns)),
+            "duplicates_removed": max(duplicates_removed, dupes_before),
+            "nulls_before": nulls_before_total,
+            "nulls_after": nulls_after_total,
+            "raw_score": raw_score,
+            "clean_score": clean_score,
+            "score_delta": clean_score - raw_score,
+        },
     }
 
     return CleaningResult(
@@ -227,17 +340,27 @@ _CURRENCY_RE = re.compile(r"^[\$€£₹¥]?\s*[\d,]+\.?\d*$")
 
 def _infer_types(df: pd.DataFrame) -> pd.DataFrame:
     """Parse date-like columns, numeric strings with currency/commas, and booleans."""
+    converted, _ = _infer_types_with_audit(df)
+    return converted
+
+
+def _infer_types_with_audit(df: pd.DataFrame) -> tuple[pd.DataFrame, list[dict[str, str]]]:
+    """Parse date-like columns, numeric strings with currency/commas, and booleans, returning conversion audit."""
     result = df.copy()
+    conversions: list[dict[str, str]] = []
     for col in result.columns:
         if result[col].dtype == object or pd.api.types.is_string_dtype(result[col]):
             non_null = result[col].dropna()
             if non_null.empty:
                 continue
 
+            orig_dtype = str(result[col].dtype)
+
             # Boolean detection
             lowered = non_null.astype(str).str.strip().str.lower()
             if len(lowered) > 0 and lowered.isin(_BOOL_MAP.keys()).all():
                 result[col] = result[col].astype(str).str.strip().str.lower().map(_BOOL_MAP)
+                conversions.append({"column": str(col), "from_type": orig_dtype, "to_type": "bool"})
                 continue
 
             # Date detection (try sample first)
@@ -246,6 +369,7 @@ def _infer_types(df: pd.DataFrame) -> pd.DataFrame:
                 parsed = pd.to_datetime(sample, format="mixed", errors="coerce")
                 if parsed.notna().sum() >= len(sample) * 0.8:
                     result[col] = pd.to_datetime(result[col], format="mixed", errors="coerce")
+                    conversions.append({"column": str(col), "from_type": orig_dtype, "to_type": "datetime64"})
                     continue
             except Exception:
                 pass
@@ -259,8 +383,9 @@ def _infer_types(df: pd.DataFrame) -> pd.DataFrame:
                     .str.replace(r"[\$€£₹¥,\s]", "", regex=True)
                 )
                 result[col] = pd.to_numeric(cleaned_numeric, errors="coerce")
+                conversions.append({"column": str(col), "from_type": orig_dtype, "to_type": str(result[col].dtype)})
                 continue
-    return result
+    return result, conversions
 
 
 # ---------------------------------------------------------------------------

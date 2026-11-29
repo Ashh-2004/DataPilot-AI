@@ -38,7 +38,17 @@ class AnomalyDetector:
             return empty_result
 
         numeric_df = df.select_dtypes(include=[np.number]).copy()
+        # Exclude ID-like and zero-variance columns when other numeric metrics exist
+        non_id_cols = [
+            c for c in numeric_df.columns
+            if not str(c).lower().endswith("_id") and str(c).lower() != "id"
+        ]
+        if non_id_cols:
+            numeric_df = numeric_df[non_id_cols]
         numeric_df = numeric_df.dropna(axis=1, how="all")
+        non_const_cols = [c for c in numeric_df.columns if numeric_df[c].nunique(dropna=True) > 1]
+        if non_const_cols:
+            numeric_df = numeric_df[non_const_cols]
         if numeric_df.empty:
             return empty_result
 
@@ -65,8 +75,11 @@ class AnomalyDetector:
                     "anomaly_rows": anomaly_rows,
                     "anomaly_count": int(len(anomaly_indices)),
                     "anomaly_columns": anomaly_columns,
+                    "affected_metric": anomaly_columns[0] if anomaly_columns else None,
                     "has_anomaly": bool(len(anomaly_indices)),
                     "anomaly_scores": [float(score) for score in scores],
+                    "method": "isolation_forest",
+                    "severity": "high" if len(anomaly_indices) >= max(3, int(0.1 * len(df))) else "medium",
                 }
             except Exception:
                 LOGGER.warning("IsolationForest failed, falling back to Z-score", exc_info=True)
@@ -103,8 +116,11 @@ class AnomalyDetector:
             "anomaly_rows": anomaly_rows,
             "anomaly_count": int(len(anomaly_indices)),
             "anomaly_columns": sorted(flagged_cols),
+            "affected_metric": sorted(flagged_cols)[0] if flagged_cols else None,
             "has_anomaly": bool(len(anomaly_indices)),
             "anomaly_scores": [float(s) for s in max_z],
+            "method": "z_score_fallback",
+            "severity": "high" if len(anomaly_indices) >= max(3, int(0.1 * len(df))) else "medium",
         }
 
     def _shap_explanations(
@@ -118,16 +134,17 @@ class AnomalyDetector:
             return {}
         try:
             if shap is not None:
-                shap_values = shap.TreeExplainer(model).shap_values(numeric_df)
+                flagged_slice = numeric_df.iloc[anomaly_indices]
+                shap_values = shap.TreeExplainer(model).shap_values(flagged_slice)
                 if isinstance(shap_values, list):
                     shap_values = shap_values[0]
                 shap_array = np.asarray(shap_values)
                 return {
-                    int(index): [
+                    int(orig_idx): [
                         numeric_df.columns[column_index]
-                        for column_index in np.argsort(np.abs(shap_array[index]))[-3:][::-1]
+                        for column_index in np.argsort(np.abs(shap_array[pos]))[-3:][::-1]
                     ]
-                    for index in anomaly_indices
+                    for pos, orig_idx in enumerate(anomaly_indices)
                 }
         except Exception:
             LOGGER.warning("SHAP explanation failed; using all numeric columns", exc_info=True)

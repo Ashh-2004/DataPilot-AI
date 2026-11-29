@@ -16,8 +16,11 @@ class PipelineState(TypedDict, total=False):
     answer: str
     key_insights: list[str]
     limitations: list[str]
+    recommendations: list[str]
     follow_up_questions: list[str]
     insight: str
+    sql_explanation: str | None
+    ambiguity_warnings: list[str]
     chart: dict[str, Any] | None
     anomaly: bool
     anomaly_details: dict[str, Any] | None

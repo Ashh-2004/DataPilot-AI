@@ -80,6 +80,107 @@ class DatasetProfiler:
         ]
         return any(unique_vals.issubset(pair) for pair in boolean_pairs)
 
+    @classmethod
+    def _check_column_type_consistency(cls, series: pd.Series) -> bool:
+        """Check if >95% of non-null values match the detected dtype of the column."""
+        non_null = series.dropna()
+        if len(non_null) == 0:
+            return True
+
+        # If already natively typed as numeric, boolean, or datetime in pandas
+        if pd.api.types.is_numeric_dtype(series):
+            return True
+        if pd.api.types.is_bool_dtype(series):
+            return True
+        if pd.api.types.is_datetime64_any_dtype(series):
+            return True
+
+        # Check Python base types in object/mixed column
+        def _base_type(v: Any) -> str:
+            if isinstance(v, (int, float, np.number)) and not isinstance(v, bool):
+                return "numeric"
+            if isinstance(v, (bool, np.bool_)):
+                return "bool"
+            if isinstance(v, (pd.Timestamp, np.datetime64)):
+                return "datetime"
+            if isinstance(v, str):
+                return "str"
+            return type(v).__name__
+
+        type_counts = non_null.map(_base_type).value_counts()
+        if type_counts.iloc[0] / len(non_null) <= 0.95:
+            return False
+
+        # If values are strings, check semantic type consistency:
+        # Numeric check: if >50% parse as numeric, detected dtype is numeric
+        num_converted = pd.to_numeric(non_null, errors="coerce")
+        num_ratio = num_converted.notna().sum() / len(non_null)
+        if 0.5 < num_ratio <= 0.95:
+            return False
+
+        # Datetime check: if column looks like dates
+        if cls._is_datetime_col(series):
+            try:
+                dt_converted = pd.to_datetime(non_null, errors="coerce", format="mixed")
+                dt_ratio = dt_converted.notna().sum() / len(non_null)
+                if dt_ratio <= 0.95:
+                    return False
+            except Exception:
+                pass
+
+        # Boolean check: if values look like booleans
+        bool_set = {"true", "false", "0", "1", "0.0", "1.0", "yes", "no", "y", "n", "active", "inactive", "t", "f"}
+        bool_count = non_null.map(lambda v: isinstance(v, (bool, np.bool_)) or str(v).strip().lower() in bool_set).sum()
+        bool_ratio = bool_count / len(non_null)
+        if 0.5 < bool_ratio <= 0.95:
+            return False
+
+        return True
+
+    def quality_score(self, df: pd.DataFrame | None = None) -> dict[str, Any]:
+        """Compute dataset health metrics and quality score clamped between 0 and 100."""
+        if df is None and isinstance(self, pd.DataFrame):
+            df = self
+
+        if df is None or df.empty or len(df.columns) == 0:
+            total_r = len(df) if df is not None else 0
+            total_c = len(df.columns) if df is not None else 0
+            return {
+                "score": 100.0,
+                "missing_pct": 0.0,
+                "duplicate_pct": 0.0,
+                "duplicate_rows": 0,
+                "type_issues": 0,
+                "total_rows": total_r,
+                "total_columns": total_c,
+            }
+
+        total_rows = len(df)
+        total_columns = len(df.columns)
+
+        missing_pct = (df.isnull().sum().sum() / df.size) * 100.0 if df.size > 0 else 0.0
+        duplicate_rows = int(df.duplicated().sum())
+        duplicate_pct = (duplicate_rows / total_rows) * 100.0 if total_rows > 0 else 0.0
+
+        type_issues = 0
+        for col in df.columns:
+            if not DatasetProfiler._check_column_type_consistency(df[col]):
+                type_issues += 1
+
+        type_issue_pct = (type_issues / total_columns) * 100.0 if total_columns > 0 else 0.0
+        score = 100.0 - (missing_pct * 0.4) - (duplicate_pct * 0.3) - (type_issue_pct * 0.3)
+        score = max(0.0, min(100.0, float(score)))
+
+        return {
+            "score": round(score, 2),
+            "missing_pct": round(missing_pct, 2),
+            "duplicate_pct": round(duplicate_pct, 2),
+            "duplicate_rows": duplicate_rows,
+            "type_issues": type_issues,
+            "total_rows": total_rows,
+            "total_columns": total_columns,
+        }
+
     @staticmethod
     def profile(df: pd.DataFrame) -> dict[str, Any]:
         """Infer column types, per-column statistics, sample values, and quality metrics."""
@@ -223,4 +324,5 @@ class DatasetProfiler:
             "duplicate_row_count": duplicate_row_count,
             "data_quality_score": quality_score,
             "missing_pct": missing_pct_map,
+            "quality_health": DatasetProfiler().quality_score(df),
         }

@@ -10,6 +10,7 @@ import pandas as pd
 import requests
 
 LOGGER = logging.getLogger(__name__)
+CLASSIFICATION_CACHE: dict[str, dict[str, Any]] = {}
 
 
 class DatasetClassifier:
@@ -147,10 +148,34 @@ class DatasetClassifier:
             "reasoning": "Domain ambiguous or general tabular dataset; using generic analysis tasks.",
         }
 
-    def classify(self, df: pd.DataFrame, profile: dict[str, Any]) -> dict[str, Any]:
+    def classify(
+        self,
+        df: pd.DataFrame,
+        profile: dict[str, Any],
+        use_llm: bool = True,
+    ) -> dict[str, Any]:
         """Classify dataset using Ollama LLM, enforcing valid JSON schema and confidence check."""
         columns = [str(c) for c in df.columns]
         sample_records = df.head(3).to_dict(orient="records")
+        cache_key = json.dumps(
+            {
+                "columns": columns,
+                "sample": sample_records,
+                "numeric": profile.get("numeric_cols", []),
+                "categorical": profile.get("categorical_cols", []),
+                "dates": profile.get("datetime_cols", []),
+            },
+            sort_keys=True,
+            default=str,
+        )
+        cached = CLASSIFICATION_CACHE.get(cache_key)
+        if cached is not None:
+            return dict(cached)
+
+        if not use_llm:
+            fallback = self._fallback_classify(df, profile)
+            CLASSIFICATION_CACHE[cache_key] = dict(fallback)
+            return fallback
 
         prompt = (
             f"Given column names: {columns}, sample rows: {sample_records},\n"
@@ -178,7 +203,7 @@ class DatasetClassifier:
                     "stream": False,
                     "options": {"temperature": 0.0, "num_predict": 256},
                 },
-                timeout=35,
+                timeout=float(os.getenv("DATAPILOT_CLASSIFIER_TIMEOUT", "12")),
             )
             if res.status_code == 200:
                 body = res.json()
@@ -193,6 +218,7 @@ class DatasetClassifier:
                     if isinstance(parsed, dict) and "dataset_type" in parsed:
                         confidence = float(parsed.get("confidence", 0.0))
                         if confidence >= 0.5:
+                            CLASSIFICATION_CACHE[cache_key] = dict(parsed)
                             return parsed
                         else:
                             LOGGER.info("Classifier LLM confidence %.2f < 0.5; falling back", confidence)
@@ -200,7 +226,9 @@ class DatasetClassifier:
             LOGGER.warning("Ollama classification call failed (%s); using fallback", exc)
 
         try:
-            return self._fallback_classify(df, profile)
+            fallback = self._fallback_classify(df, profile)
+            CLASSIFICATION_CACHE[cache_key] = dict(fallback)
+            return fallback
         except Exception as exc:
             LOGGER.warning("Fallback classifier failed (%s); returning generic default", exc)
             return {

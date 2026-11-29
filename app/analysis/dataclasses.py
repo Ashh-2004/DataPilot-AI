@@ -76,6 +76,32 @@ class Report:
     generated_at: datetime = field(default_factory=datetime.now)
     profile: dict[str, Any] = field(default_factory=dict)
     classification: dict[str, Any] = field(default_factory=dict)
+    knowledge_graph: dict[str, Any] = field(default_factory=dict)
+    quality_health: dict[str, Any] = field(default_factory=dict)
+
+    def __getitem__(self, key: str) -> Any:
+        return self.to_dict()[key]
+
+    def __setitem__(self, key: str, value: Any) -> None:
+        if hasattr(self, key):
+            setattr(self, key, value)
+        else:
+            self.__dict__[key] = value
+
+    def get(self, key: str, default: Any = None) -> Any:
+        return self.to_dict().get(key, default)
+
+    def __contains__(self, key: str) -> bool:
+        return key in self.to_dict()
+
+    def keys(self):
+        return self.to_dict().keys()
+
+    def values(self):
+        return self.to_dict().values()
+
+    def items(self):
+        return self.to_dict().items()
 
     def to_dict(self) -> dict[str, Any]:
         """Convert Report to JSON-serializable dictionary."""
@@ -91,6 +117,17 @@ class Report:
                     "content": s.content,
                     "table": _df_to_serializable_records(s.table),
                     "insight": s.insight,
+                    "charts": [
+                        {
+                            "chart_type": c.chart_type,
+                            "title": c.title,
+                            "x": c.x,
+                            "y": c.y,
+                            "color": c.color,
+                            "data": _df_to_serializable_records(c.data) if isinstance(c.data, pd.DataFrame) else [],
+                        }
+                        for c in (s.charts or [])
+                    ],
                     "skipped": s.skipped,
                     "skip_reason": s.skip_reason,
                 }
@@ -111,6 +148,8 @@ class Report:
             ],
             "profile": self.profile,
             "classification": self.classification,
+            "knowledge_graph": self.knowledge_graph,
+            "quality_health": self.quality_health or self.profile.get("quality_health", {}),
             "generated_at": self.generated_at.isoformat(),
         }
 

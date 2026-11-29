@@ -11,6 +11,7 @@ import requests
 from app.analysis.dataclasses import AnalysisResult, ChartSpec, Report
 
 LOGGER = logging.getLogger(__name__)
+REPORT_TEXT_CACHE: dict[tuple[str, str, str], Any] = {}
 
 
 class ReportBuilder:
@@ -27,6 +28,7 @@ class ReportBuilder:
         results: list[AnalysisResult],
         classification: dict[str, Any],
         profile: dict[str, Any],
+        use_llm: bool = True,
     ) -> Report:
         """Assemble structured Report with LLM executive summary, key metrics, limitations, and charts."""
         dataset_type = classification.get("dataset_type", "generic")
@@ -67,8 +69,10 @@ class ReportBuilder:
             ]
         else:
             joined_insights = " | ".join(all_insights) if all_insights else "Standard exploratory analysis completed."
-            exec_summary = self._generate_executive_summary(dataset_type, key_entity, joined_insights, key_metrics)
-            recommendations = self._generate_recommendations(joined_insights, key_metrics)
+            exec_summary = self._generate_executive_summary(
+                dataset_type, key_entity, joined_insights, key_metrics, use_llm=use_llm
+            )
+            recommendations = self._generate_recommendations(joined_insights, key_metrics, use_llm=use_llm)
 
         # Auto-generate Data Limitations
         data_limitations = self._generate_limitations(profile, classification, results)
@@ -89,9 +93,17 @@ class ReportBuilder:
         )
 
     def _generate_executive_summary(
-        self, dataset_type: str, key_entity: str, insights: str, metrics: dict[str, Any]
+        self,
+        dataset_type: str,
+        key_entity: str,
+        insights: str,
+        metrics: dict[str, Any],
+        use_llm: bool = True,
     ) -> str:
         """Call Ollama to generate 4-sentence data-specific executive summary with fallback."""
+        cache_key = ("summary", dataset_type, f"{key_entity}|{insights}|{metrics}")
+        if cache_key in REPORT_TEXT_CACHE:
+            return str(REPORT_TEXT_CACHE[cache_key])
         prompt = (
             f"You are a senior data analyst. Write a 4-sentence executive summary for a {dataset_type} dataset "
             f"where each row is a {key_entity}.\n"
@@ -101,6 +113,8 @@ class ReportBuilder:
         )
 
         try:
+            if not use_llm:
+                raise RuntimeError("LLM disabled for upload analysis")
             res = requests.post(
                 f"{self.base_url}/api/generate",
                 json={
@@ -109,25 +123,37 @@ class ReportBuilder:
                     "stream": False,
                     "options": {"temperature": 0.2},
                 },
-                timeout=12,
+                timeout=float(os.getenv("DATAPILOT_SUMMARY_TIMEOUT", "10")),
             )
             if res.status_code == 200:
                 summary_text = res.json().get("response", "").strip()
                 if len(summary_text) > 40:
+                    REPORT_TEXT_CACHE[cache_key] = summary_text
                     return summary_text
         except Exception as exc:
-            LOGGER.warning("LLM executive summary generation failed (%s); using synthetic fallback", exc)
+            log_method = LOGGER.warning if use_llm else LOGGER.debug
+            log_method("LLM executive summary generation failed (%s); using synthetic fallback", exc)
 
         # Fallback 4-sentence summary
-        return (
+        fallback = (
             f"Automated profiling of this {dataset_type} dataset ({metrics.get('Total Records', 0)} rows) reveals a data quality score of {metrics.get('Data Quality Score', '100/100')}. "
             f"Key findings indicate {insights[:120]}... "
             f"Primary dataset features demonstrate structural completeness with {metrics.get('Duplicate Rows', 0)} duplicate rows detected prior to cleaning. "
             "Strategic metrics suggest focusing optimization on high-variance variables to improve performance."
         )
+        REPORT_TEXT_CACHE[cache_key] = fallback
+        return fallback
 
-    def _generate_recommendations(self, insights: str, metrics: dict[str, Any]) -> list[str]:
+    def _generate_recommendations(
+        self,
+        insights: str,
+        metrics: dict[str, Any],
+        use_llm: bool = True,
+    ) -> list[str]:
         """Call Ollama to generate 5 specific business recommendations referencing numbers."""
+        cache_key = ("recommendations", "", f"{insights}|{metrics}")
+        if cache_key in REPORT_TEXT_CACHE:
+            return list(REPORT_TEXT_CACHE[cache_key])
         prompt = (
             f"Given these analysis findings: {insights} and metrics: {metrics}, "
             "write 5 specific, actionable business recommendations. "
@@ -135,6 +161,8 @@ class ReportBuilder:
         )
 
         try:
+            if not use_llm:
+                raise RuntimeError("LLM disabled for upload analysis")
             res = requests.post(
                 f"{self.base_url}/api/generate",
                 json={
@@ -143,7 +171,7 @@ class ReportBuilder:
                     "stream": False,
                     "options": {"temperature": 0.2, "num_predict": 512},
                 },
-                timeout=35,
+                timeout=float(os.getenv("DATAPILOT_RECOMMENDATIONS_TIMEOUT", "15")),
             )
             if res.status_code == 200:
                 raw_text = res.json().get("response", "").strip()
@@ -157,17 +185,22 @@ class ReportBuilder:
                     matches = re.findall(r'"([^"\\]*(?:\\.[^"\\]*)*)"', clean_json)
                     recs = [m.strip() for m in matches if len(m.strip()) > 15]
                 if isinstance(recs, list) and len(recs) >= 3:
-                    return [str(r) for r in recs[:5]]
+                    recommendations = [str(r) for r in recs[:5]]
+                    REPORT_TEXT_CACHE[cache_key] = recommendations
+                    return recommendations
         except Exception as exc:
-            LOGGER.warning("LLM recommendations generation failed (%s); using synthetic fallback", exc)
+            log_method = LOGGER.warning if use_llm else LOGGER.debug
+            log_method("LLM recommendations generation failed (%s); using synthetic fallback", exc)
 
-        return [
+        fallback = [
             f"Address missing data rates across columns to preserve quality score above {metrics.get('Data Quality Score', '90/100')}.",
             f"Investigate statistical outliers to safeguard remaining {metrics.get('Total Records', 0)} rows against anomaly bias.",
             "Implement automated data validation pipelines to prevent duplicate row accumulation.",
             "Segment entity cohorts to increase retention and lifetime performance.",
             "Establish real-time monitoring for high-variance numerical metrics.",
         ]
+        REPORT_TEXT_CACHE[cache_key] = fallback
+        return fallback
 
     def _generate_limitations(
         self, profile: dict[str, Any], classification: dict[str, Any], results: list[AnalysisResult]

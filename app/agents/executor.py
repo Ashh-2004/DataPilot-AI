@@ -4,6 +4,7 @@ from datetime import date
 import logging
 import os
 import re
+import time
 from pathlib import Path
 from typing import Any
 
@@ -13,7 +14,12 @@ from langchain_ollama import ChatOllama
 
 from app.mcp.duckdb_tool import DuckDBTool
 from app.mcp.neo4j_tool import Neo4jTool
-from app.services.sql_guardrails import SQLValidationError, validate_sql
+from app.services.agent_security import redact_sensitive_error, sanitize_prompt_input, truncate_model_output
+from app.services.sql_guardrails import (
+    SQLValidationError,
+    check_join_row_explosion,
+    validate_sql,
+)
 
 LOGGER = logging.getLogger(__name__)
 MAX_RETRIES = 3
@@ -38,6 +44,7 @@ class ExecutorAgent:
             base_url=base_url,
             temperature=0,
             num_ctx=3072,
+            num_predict=500,
         )
         self.few_shot_examples = self._load_few_shot_examples()
         self.gemini_api_key = os.getenv("GEMINI_API_KEY", "") or os.getenv("GOOGLE_API_KEY", "")
@@ -54,7 +61,7 @@ class ExecutorAgent:
                 data = yaml.safe_load(f)
             examples = data.get("examples", [])
             lines = ["Here are examples of questions and their correct DuckDB SQL queries:"]
-            for ex in examples[:8]:
+            for ex in examples[:15]:
                 q = ex.get("question", "")
                 sql = ex.get("sql", "").strip()
                 lines.append(f"Question: {q}\nSQL: {sql}\n")
@@ -67,6 +74,21 @@ class ExecutorAgent:
         from app.api.main import SQL_FAILURE_COUNT, SQL_RETRY_COUNT
 
         plan = state.get("plan", {})
+        if plan.get("intent") == "clarification_needed":
+            msg = plan.get("clarification_message", "Could you please clarify which table you would like to query?")
+            return {
+                "results": [],
+                "columns": [],
+                "final_sql": None,
+                "sql_attempts": [],
+                "retry_count": 0,
+                "error": None,
+                "answer": msg,
+                "key_insights": [],
+                "limitations": [],
+                "follow_up_questions": [],
+            }
+
         question = state.get("question", "")
         schema = state.get("schema_context", "") or self.duckdb_tool.schema_context()
         initial_sql = str(plan.get("sql_hint", "")).strip()
@@ -98,10 +120,18 @@ class ExecutorAgent:
                     current_sql = self._generate_sql(question, schema, attempt=attempt + 1, prev_error=explain_err)
                 continue
 
-            # Step 2: Execution
+            # Step 2: Execution with timing & audit logging
             try:
+                exec_started = time.perf_counter()
                 results = self.duckdb_tool.execute_read_only(clean_sql)
-                sql_attempts.append({"attempt": attempt + 1, "sql": clean_sql, "error": None, "rows": len(results)})
+                elapsed_ms = (time.perf_counter() - exec_started) * 1000.0
+                sql_attempts.append({
+                    "attempt": attempt + 1,
+                    "sql": clean_sql,
+                    "error": None,
+                    "rows": len(results),
+                    "elapsed_ms": round(elapsed_ms, 2),
+                })
                 
                 # Check for suspicious empty results on answerable questions
                 if len(results) == 0 and attempt < MAX_RETRIES and self._seems_suspiciously_empty(clean_sql):
@@ -116,9 +146,27 @@ class ExecutorAgent:
                     continue
 
                 # Query succeeded!
-                LOGGER.info("Query succeeded on attempt %d: %s (returned %d rows)", attempt + 1, clean_sql, len(results))
+                LOGGER.info(
+                    "executor stage=query_complete attempt=%d rows=%d elapsed_ms=%.1f sql=%s",
+                    attempt + 1,
+                    len(results),
+                    elapsed_ms,
+                    clean_sql,
+                )
                 self.neo4j_tool.record_query(question, {"sql_hint": clean_sql, "intent": plan.get("intent", "")})
                 columns = list(results[0].keys()) if results else []
+
+                # Join row explosion check & warning
+                warnings: list[str] = []
+                user_tables = self.duckdb_tool.list_user_tables()
+                referenced = [t for t in user_tables if f'"{t}"' in clean_sql or f" {t} " in clean_sql or f" {t}," in clean_sql]
+                if len(referenced) > 1:
+                    row_counts = self.duckdb_tool.get_table_row_counts(referenced)
+                    explosion_warn = check_join_row_explosion(len(results), row_counts)
+                    if explosion_warn:
+                        LOGGER.warning(explosion_warn)
+                        warnings.append(explosion_warn)
+
                 return {
                     "results": results,
                     "columns": columns,
@@ -126,6 +174,7 @@ class ExecutorAgent:
                     "sql_attempts": sql_attempts,
                     "retry_count": attempt,
                     "error": None,
+                    "limitations": warnings,
                 }
             except Exception as exc:
                 last_error = str(exc)
@@ -166,22 +215,35 @@ class ExecutorAgent:
         else:
             strategy = "STRATEGY: RE-PLAN FROM SCRATCH. Write the simplest possible SELECT query that answers the question."
 
+        join_rules = ""
+        if prev_error and any(k in prev_error.lower() for k in ["ambiguous", "binder", "missing join", "explosion", "cartesian"]):
+            join_rules = (
+                "\nJOIN REPAIR RULES:\n"
+                "- When querying multiple tables, qualify EVERY column in SELECT, WHERE, GROUP BY, and ORDER BY with its table name (e.g. \"orders\".\"customer_id\").\n"
+                "- Always provide explicit JOIN ... ON syntax matching the confirmed foreign keys (e.g. FROM \"orders\" JOIN \"customers\" ON \"orders\".\"customer_id\" = \"customers\".\"customer_id\").\n"
+                "- Avoid Cartesian products; ensure all joined tables have proper join equality conditions.\n"
+            )
+
+        safe_question = sanitize_prompt_input(question)
+        safe_prev_error = redact_sensitive_error(prev_error or "")
         prompt = (
             "You are an expert DuckDB SQL engineer.\n"
             f"Available Database Tables: {tables_str}\n"
             f"Database Schema:\n{schema}\n\n"
             f"{self.few_shot_examples}\n\n"
             f"Current Date: {today_str}\n"
-            f"User Question: {question}\n\n"
-            f"Previous Attempt Failed With Error:\n{prev_error}\n\n"
-            f"{strategy}\n\n"
+            f"User Question: {safe_question}\n\n"
+            f"Previous Attempt Failed With Error:\n{safe_prev_error}\n\n"
+            f"{strategy}\n"
+            f"{join_rules}\n"
             "RULES:\n"
             "1. Output ONLY the raw SQL query. No markdown backticks, no quotes around the whole block, no conversational text.\n"
             f"2. You MUST ONLY query tables that exist in the database: {tables_str}.\n"
             "3. Dialect: DuckDB only. Quote identifiers with double quotes: \"table_name\".\"column_name\".\n"
             "4. Relative dates: use DuckDB current_date, date_trunc('month', current_date), INTERVAL '1 month'.\n"
             "5. Case-insensitivity: Use ILIKE or LOWER() when filtering text if exact case might differ.\n"
-            "6. Single statement only.\n\n"
+            "6. Single statement only.\n"
+            "7. When querying multiple tables, ALWAYS qualify column names with their table name: \"table\".\"column\" and use explicit JOIN ... ON clauses.\n\n"
             "SQL Query:"
         )
 
@@ -192,25 +254,26 @@ class ExecutorAgent:
                 if gemini_sql:
                     return gemini_sql
             except Exception as exc:
-                LOGGER.warning("Gemini SQL generation failed: %s; falling back to Ollama", exc)
+                LOGGER.warning("Gemini SQL generation failed: %s; falling back to Ollama", redact_sensitive_error(str(exc)))
 
         # Default Ollama generation
         try:
             response = self.llm.invoke(prompt)
-            content = response.content if isinstance(response.content, str) else str(response.content)
+            content = truncate_model_output(response.content if isinstance(response.content, str) else str(response.content))
             return self._extract_sql(content)
         except Exception as exc:
-            LOGGER.warning("Ollama SQL retry generation failed: %s", exc)
+            LOGGER.warning("Ollama SQL retry generation failed: %s", redact_sensitive_error(str(exc)))
             return ""
 
     def _call_gemini(self, prompt: str) -> str:
         """Optional stronger backend: direct Google Gemini REST API."""
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key={self.gemini_api_key}"
+        url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent"
+        headers = {"Content-Type": "application/json", "x-goog-api-key": self.gemini_api_key}
         payload = {
             "contents": [{"parts": [{"text": prompt}]}],
             "generationConfig": {"temperature": 0.0, "maxOutputTokens": 300},
         }
-        res = requests.post(url, json=payload, timeout=20)
+        res = requests.post(url, json=payload, headers=headers, timeout=20)
         res.raise_for_status()
         data = res.json()
         candidates = data.get("candidates", [])

@@ -232,4 +232,35 @@ class AnalysisPlanner:
                 )
             )
 
+        # 12. ML Forecasting, Segmentation, and Churn Prediction (assumption-gated)
+        if date_col and val_cols:
+            tasks.append(
+                AnalysisTask(
+                    name="forecasting_analysis",
+                    description="Forecast future metric periods with chronological holdout evaluation.",
+                    required_columns=[date_col, val_cols[0]],
+                    analysis_fn=runner.forecasting_analysis,
+                )
+            )
+
+        if len(num_cols) >= 2:
+            tasks.append(
+                AnalysisTask(
+                    name="segmentation_analysis",
+                    description="Segment entities with StandardScaler + KMeans and silhouette evaluation.",
+                    required_columns=num_cols[:2],
+                    analysis_fn=runner.segmentation_analysis,
+                )
+            )
+
+        if status_col:
+            tasks.append(
+                AnalysisTask(
+                    name="churn_prediction_analysis",
+                    description="Train leakage-safe binary churn classifier when valid labelled target exists.",
+                    required_columns=[status_col],
+                    analysis_fn=runner.churn_prediction_analysis,
+                )
+            )
+
         return tasks

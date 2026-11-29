@@ -7,6 +7,12 @@ services:
     env_file:
       - path: .env
         required: false
+    environment:
+      DATAPILOT_ENV: ${DATAPILOT_ENV:-development}
+      OLLAMA_BASE_URL: http://ollama:11434
+      DUCKDB_PATH: /app/data/datapilot.duckdb
+      NEO4J_URI: bolt://neo4j:7687
+      REDIS_URL: redis://redis:6379/0
     volumes:
       - duckdb_data:/app/data
       - ./data:/app/seed-data:ro
@@ -15,8 +21,15 @@ services:
     depends_on:
       neo4j:
         condition: service_healthy
+      redis:
+        condition: service_started
       ollama:
         condition: service_started
+    healthcheck:
+      test: [ "CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health', timeout=3)" ]
+      interval: 15s
+      timeout: 5s
+      retries: 5
 
   frontend:
     build:
@@ -27,6 +40,7 @@ services:
       - path: .env
         required: false
     environment:
+      PYTHONPATH: /app
       API_URL: http://api:8000
     ports:
       - "8501:8501"
@@ -41,10 +55,10 @@ services:
       - neo4j_data:/data
       - neo4j_logs:/logs
     ports:
-      - "7474:7474"
-      - "7687:7687"
+      - "127.0.0.1:7474:7474"
+      - "127.0.0.1:7687:7687"
     healthcheck:
-      test: ["CMD-SHELL", "wget -qO- http://localhost:7474 >/dev/null || exit 1"]
+      test: [ "CMD-SHELL", "wget -qO- http://localhost:7474 >/dev/null || exit 1" ]
       interval: 10s
       timeout: 5s
       retries: 12
@@ -59,7 +73,7 @@ services:
     volumes:
       - ollama_data:/root/.ollama
     ports:
-      - "11434:11434"
+      - "127.0.0.1:11434:11434"
 
   n8n:
     image: n8nio/n8n:1.74.1
@@ -69,14 +83,14 @@ services:
     volumes:
       - n8n_data:/home/node/.n8n
     ports:
-      - "5678:5678"
+      - "127.0.0.1:5678:5678"
 
   prometheus:
     image: prom/prometheus:v3.1.0
     volumes:
       - ./infra/prometheus.yml:/etc/prometheus/prometheus.yml:ro
     ports:
-      - "9090:9090"
+      - "127.0.0.1:9090:9090"
     depends_on:
       - api
 
@@ -84,8 +98,10 @@ services:
     image: grafana/grafana:11.4.0
     volumes:
       - grafana_data:/var/lib/grafana
+      - ./infra/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./infra/grafana/dashboards:/var/lib/grafana/dashboards:ro
     ports:
-      - "3000:3000"
+      - "127.0.0.1:3000:3000"
     depends_on:
       - prometheus
 

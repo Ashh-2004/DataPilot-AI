@@ -29,8 +29,25 @@ _FORBIDDEN_TYPES = {
 
 # Forbidden function / command names (case-insensitive)
 _FORBIDDEN_NAMES = {
-    "copy", "attach", "install", "load", "pragma", "export",
+    "copy", "attach", "detach", "install", "load", "pragma", "export",
     "import", "checkpoint", "vacuum", "call",
+    # DuckDB file/network/environment/metadata reading functions
+    "read_csv", "read_csv_auto", "read_parquet", "read_json",
+    "read_json_auto", "read_ndjson", "read_ndjson_auto",
+    "read_text", "read_blob", "read_xlsx", "st_read",
+    "csv_scan", "json_scan", "parquet_scan", "parquet_metadata", "parquet_schema",
+    "iceberg_scan", "delta_scan", "query_table",
+    "glob", "getenv", "current_setting", "current_database", "version",
+    "duckdb_secrets", "duckdb_tables", "duckdb_columns", "duckdb_databases",
+    "duckdb_extensions", "duckdb_functions", "duckdb_settings", "duckdb_variables",
+    "duckdb_views", "duckdb_indexes", "duckdb_schemas", "duckdb_memory",
+    "duckdb_temporary_files", "pragma_table_info", "pragma_database_list",
+    "pragma_version", "sql_auto_complete",
+    "http_get", "sqlite_attach", "postgres_attach",
+}
+
+_FORBIDDEN_SCHEMAS = {
+    "information_schema", "pg_catalog", "system", "sys", "temp", "duckdb",
 }
 
 
@@ -42,8 +59,13 @@ class SQLValidationError(ValueError):
 # Public API
 # ---------------------------------------------------------------------------
 
-def validate_sql(sql: str) -> str:
+def validate_sql(sql: str, table_columns: dict[str, list[str]] | None = None) -> str:
     """Validate and normalise a SQL string for safe read-only execution.
+
+    Enforces:
+    - SELECT/WITH only, single statement, no DDL/DML/COPY/ATTACH
+    - Automatic LIMIT injection / capping
+    - Join safety: forbids missing join keys and ambiguous column names when table_columns is provided
 
     Returns the cleaned SQL on success.
     Raises SQLValidationError on any violation.
@@ -75,11 +97,9 @@ def validate_sql(sql: str) -> str:
 
     # --- Check statement type ----------------------------------------------
     if not isinstance(statement, (exp.Select, exp.Union, exp.Intersect, exp.Except)):
-        # Allow CTEs (WITH ... SELECT)
-        if not (hasattr(statement, "find") and statement.find(exp.Select)):
-            raise SQLValidationError(
-                f"Only SELECT/WITH queries are allowed, got {type(statement).__name__}."
-            )
+        raise SQLValidationError(
+            f"Only SELECT/WITH queries are allowed, got {type(statement).__name__}."
+        )
 
     # --- Walk AST for forbidden nodes --------------------------------------
     for node in statement.walk():
@@ -88,13 +108,120 @@ def validate_sql(sql: str) -> str:
         # Check function/command names
         if isinstance(node, (exp.Anonymous, exp.Func)):
             name = getattr(node, "name", "") or ""
-            if name.lower() in _FORBIDDEN_NAMES:
-                raise SQLValidationError(f"Forbidden SQL function/command: {name}.")
+            sql_name = node.sql_name() if hasattr(node, "sql_name") else ""
+            if name.lower() in _FORBIDDEN_NAMES or sql_name.lower() in _FORBIDDEN_NAMES:
+                bad_name = name or sql_name
+                raise SQLValidationError(f"Forbidden SQL function/command: {bad_name}.")
+
+    # --- Schema & internal table blocklist + Table allowlist check ----------
+    cte_names = {
+        cte.alias_or_name.lower()
+        for cte in statement.find_all(exp.CTE)
+        if cte.alias_or_name
+    }
+    allowed_tables = {t.lower() for t in table_columns.keys()} if table_columns else None
+    for tbl in statement.find_all(exp.Table):
+        tdb = (tbl.db or "").lower()
+        tcatalog = (tbl.catalog or "").lower()
+        tname = (tbl.name or "").lower()
+        if tdb in _FORBIDDEN_SCHEMAS or tcatalog in _FORBIDDEN_SCHEMAS:
+            raise SQLValidationError(f"Access to system schema '{tbl.db or tbl.catalog}' is forbidden.")
+        if tname and tname not in cte_names:
+            if allowed_tables is not None and tname not in allowed_tables:
+                raise SQLValidationError(
+                    f"Unknown or unauthorized table '{tbl.name}'. Allowed tables: {', '.join(sorted(table_columns.keys()))}."
+                )
+            if tname.startswith("_") or tname.endswith("__raw") or "__v" in tname or tname in {"sqlite_master", "sqlite_schema"}:
+                raise SQLValidationError(f"Access to internal or restricted table '{tbl.name}' is forbidden.")
+
+    # --- Join safety checks ------------------------------------------------
+    _validate_joins_and_keys(statement)
+    if table_columns:
+        _validate_ambiguous_columns(statement, table_columns)
 
     # --- Ensure a LIMIT exists; add one if missing -------------------------
     cleaned_sql = _ensure_limit(statement)
 
     return cleaned_sql
+
+
+def check_join_row_explosion(result_count: int, table_row_counts: dict[str, int]) -> str | None:
+    """Check whether a query result suffers from row explosion after joining multiple tables.
+
+    Warns if row count is much larger than the larger input table.
+    """
+    if not table_row_counts or len(table_row_counts) < 2:
+        return None
+
+    max_input = max(table_row_counts.values()) if table_row_counts else 0
+    if max_input > 0 and result_count > max(1000, 2 * max_input):
+        return (
+            f"Row explosion warning: Query returned {result_count:,} rows, which is significantly larger "
+            f"than the largest input table ({max_input:,} rows). This may indicate an accidental Cartesian product "
+            f"or many-to-many join duplication."
+        )
+    return None
+
+
+def _validate_joins_and_keys(statement: exp.Expression) -> None:
+    """Ensure explicit join keys are provided and cartesian products are caught."""
+    # 1. Check exp.Join nodes
+    for join in statement.find_all(exp.Join):
+        has_on = join.args.get("on") is not None
+        has_using = join.args.get("using") is not None
+        kind = (join.args.get("kind") or "").upper()
+        if not (has_on or has_using or "CROSS" in kind or "NATURAL" in kind):
+            table_name = join.this.name if hasattr(join.this, "name") else str(join.this)
+            raise SQLValidationError(
+                f"Missing join keys: JOIN on '{table_name}' does not specify an ON or USING condition."
+            )
+
+    # 2. Check comma-separated tables in FROM clause
+    from_clause = statement.find(exp.From)
+    if from_clause:
+        from_tables = []
+        if hasattr(from_clause, "this") and isinstance(from_clause.this, exp.Table):
+            from_tables.append(from_clause.this.name)
+        for expr in getattr(from_clause, "expressions", []):
+            if isinstance(expr, exp.Table):
+                from_tables.append(expr.name)
+        if len(from_tables) > 1:
+            where_clause = statement.find(exp.Where)
+            if not where_clause or not any(isinstance(node, exp.EQ) for node in where_clause.walk()):
+                raise SQLValidationError(
+                    f"Missing join keys: Multiple tables ({', '.join(from_tables)}) in FROM clause without an equality join condition in WHERE."
+                )
+
+
+def _validate_ambiguous_columns(statement: exp.Expression, table_columns: dict[str, list[str]]) -> None:
+    """Ensure column references in multi-table queries are qualified if they exist in multiple tables."""
+    referenced_tables: set[str] = set()
+    for t in statement.find_all(exp.Table):
+        if t.name:
+            referenced_tables.add(t.name.lower())
+
+    if len(referenced_tables) <= 1:
+        return
+
+    col_counts: dict[str, list[str]] = {}
+    for tbl_name, cols in table_columns.items():
+        if tbl_name.lower() in referenced_tables:
+            for c in cols:
+                col_counts.setdefault(c.lower(), []).append(tbl_name)
+
+    ambiguous_names = {c: tbls for c, tbls in col_counts.items() if len(tbls) > 1}
+    if not ambiguous_names:
+        return
+
+    for col_node in statement.find_all(exp.Column):
+        col_ident = (col_node.name or "").lower()
+        table_qualifier = col_node.table
+        if not table_qualifier and col_ident in ambiguous_names:
+            conflicts = ambiguous_names[col_ident]
+            raise SQLValidationError(
+                f"Ambiguous column reference: '{col_node.name}' appears in multiple tables ({', '.join(conflicts)}). "
+                f"Qualify it with its table name (e.g. \"{conflicts[0]}\".\"{col_node.name}\")."
+            )
 
 
 def explain_sql(sql: str, connection: Any) -> str | None:
@@ -121,14 +248,12 @@ def _strip_markdown(sql: str) -> str:
 
 
 def _ensure_limit(statement: exp.Expression) -> str:
-    """If the outermost SELECT has no LIMIT, add one."""
-    # Find the outermost select
-    select = statement if isinstance(statement, exp.Select) else statement.find(exp.Select)
-    if select is None:
+    """If the outermost SELECT/set-operation has no LIMIT, add one."""
+    if not isinstance(statement, (exp.Select, exp.Union, exp.Intersect, exp.Except)):
         return statement.sql(dialect="duckdb")
 
-    # Check if LIMIT already present
-    limit_node = statement.find(exp.Limit)
+    # Check only the outermost LIMIT (not inner CTE/subquery LIMITs)
+    limit_node = statement.args.get("limit")
     if limit_node is not None:
         # Cap excessive limits
         limit_val = limit_node.expression
@@ -137,17 +262,6 @@ def _ensure_limit(statement: exp.Expression) -> str:
             if val > MAX_ROW_LIMIT:
                 limit_val.set("this", str(MAX_ROW_LIMIT))
         return statement.sql(dialect="duckdb")
-
-    # Add a default limit
-    try:
-        limited = statement.copy()
-        # Use sqlglot to add limit
-        outer = limited if isinstance(limited, exp.Select) else limited.find(exp.Select)
-        if outer is not None:
-            result_sql = limited.sql(dialect="duckdb") + f" LIMIT {DEFAULT_ROW_LIMIT}"
-            return result_sql
-    except Exception:
-        pass
 
     return statement.sql(dialect="duckdb") + f" LIMIT {DEFAULT_ROW_LIMIT}"
 

@@ -1,16 +1,20 @@
 # Python-generated files
 __pycache__/
-*.py[oc]
+*.py[cod]
 build/
 dist/
 wheels/
-*.egg-info
+*.egg-info/
 
 # Virtual environments
-.venv
+.venv/
+venv/
+env/
 
 # Local environment configuration
 .env
+.env.*
+!.env.example
 
 # Binary and Office files
 *.xlsx
@@ -19,8 +23,26 @@ wheels/
 *.pptx
 ~$*
 
-# Logs
+# Logs and caches
 logs/
 *.log
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
 
+# Generated DuckDB and database artifacts
+*.duckdb
+*.duckdb.wal
+*.duckdb.tmp
 
+# Uploaded and generated data
+data/raw/
+data/upload_jobs/
+data/upload_previews/
+
+# Scratch scripts and temporary work
+scratch/
+tmp/
+temp/

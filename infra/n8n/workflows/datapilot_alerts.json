@@ -1,0 +1,87 @@
+{
+  "name": "DataPilot AI — Anomaly, KPI & Failure Alerts",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "datapilot-anomaly",
+        "responseMode": "onReceived",
+        "options": {}
+      },
+      "name": "DataPilot Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [240, 300]
+    },
+    {
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "string": [
+                  {
+                    "value1": "={{$json.body.notification_type}}",
+                    "value2": "critical_kpi"
+                  }
+                ]
+              },
+              "renameOutput": true,
+              "outputKey": "Critical KPI"
+            },
+            {
+              "conditions": {
+                "string": [
+                  {
+                    "value1": "={{$json.body.notification_type}}",
+                    "value2": "workflow_failure"
+                  }
+                ]
+              },
+              "renameOutput": true,
+              "outputKey": "Workflow Failure"
+            }
+          ]
+        },
+        "fallbackOutput": "extra"
+      },
+      "name": "Route Notification Type",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3,
+      "position": [480, 300]
+    },
+    {
+      "parameters": {
+        "channel": "#datapilot-alerts",
+        "text": "={{ '[DataPilot ' + ($json.body.severity || 'info').toUpperCase() + '] ' + ($json.body.trigger_reason || $json.body.explanation || 'Alert') }}"
+      },
+      "name": "Slack Alert",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2,
+      "position": [760, 200]
+    },
+    {
+      "parameters": {
+        "subject": "={{ 'DataPilot Critical Alert: ' + ($json.body.table_name || 'Dataset') }}",
+        "text": "={{ $json.body.executive_summary || $json.body.explanation || 'See DataPilot dashboard.' }}"
+      },
+      "name": "Email Alert",
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2,
+      "position": [760, 400]
+    }
+  ],
+  "connections": {
+    "DataPilot Webhook": {
+      "main": [[{"node": "Route Notification Type", "type": "main", "index": 0}]]
+    },
+    "Route Notification Type": {
+      "main": [
+        [{"node": "Slack Alert", "type": "main", "index": 0}, {"node": "Email Alert", "type": "main", "index": 0}],
+        [{"node": "Email Alert", "type": "main", "index": 0}],
+        [{"node": "Slack Alert", "type": "main", "index": 0}]
+      ]
+    }
+  },
+  "active": false
+}

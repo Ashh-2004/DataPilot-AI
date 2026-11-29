@@ -1,0 +1,126 @@
+"""Time-series forecasting with chronological train/test evaluation (no data leakage)."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import numpy as np
+import pandas as pd
+from sklearn.linear_model import Ridge
+from sklearn.metrics import mean_absolute_error, root_mean_squared_error
+
+
+class TimeSeriesForecaster:
+    """Forecasts aggregated numeric KPIs over regular time periods with holdout evaluation."""
+
+    @staticmethod
+    def forecast(
+        df: pd.DataFrame,
+        date_col: str,
+        value_col: str,
+        horizon: int = 6,
+    ) -> dict[str, Any]:
+        """Aggregate by period, evaluate on a chronological holdout, and forecast future periods."""
+        if date_col not in df.columns or value_col not in df.columns:
+            return {"status": "skipped", "reason": f"Missing required columns '{date_col}' or '{value_col}'."}
+
+        work = df[[date_col, value_col]].copy()
+        work[date_col] = pd.to_datetime(work[date_col], errors="coerce", format="mixed")
+        work[value_col] = pd.to_numeric(work[value_col], errors="coerce")
+        work = work.dropna(subset=[date_col, value_col]).sort_values(date_col)
+
+        if len(work) < 6:
+            return {"status": "skipped", "reason": "Insufficient non-null time-series observations (need >= 6)."}
+
+        span_days = (work[date_col].max() - work[date_col].min()).days
+        freq = "W" if span_days < 90 else "ME"
+        period_code = "W" if freq == "W" else "M"
+
+        work["period_dt"] = work[date_col].dt.to_period(period_code).dt.to_timestamp()
+        series_df = (
+            work.groupby("period_dt", as_index=False)[value_col]
+            .sum()
+            .sort_values("period_dt")
+            .reset_index(drop=True)
+        )
+
+        if len(series_df) < 6:
+            return {
+                "status": "skipped",
+                "reason": f"Insufficient aggregated periods ({len(series_df)} < 6) for reliable forecasting.",
+            }
+
+        # Build strictly deterministic calendar/trend features (no future leakage)
+        n = len(series_df)
+        series_df["t"] = np.arange(n, dtype=float)
+        series_df["month_sin"] = np.sin(2 * np.pi * series_df["period_dt"].dt.month / 12.0)
+        series_df["month_cos"] = np.cos(2 * np.pi * series_df["period_dt"].dt.month / 12.0)
+
+        feature_cols = ["t", "month_sin", "month_cos"]
+        test_size = max(2, int(round(n * 0.2)))
+        if n - test_size < 4:
+            test_size = 2
+        split_idx = n - test_size
+
+        train_df = series_df.iloc[:split_idx]
+        test_df = series_df.iloc[split_idx:]
+
+        eval_model = Ridge(alpha=1.0)
+        eval_model.fit(train_df[feature_cols], train_df[value_col])
+        test_preds = eval_model.predict(test_df[feature_cols])
+
+        y_true = test_df[value_col].to_numpy(dtype=float)
+        mae = float(mean_absolute_error(y_true, test_preds))
+        rmse = float(root_mean_squared_error(y_true, test_preds))
+        nonzero = y_true != 0
+        mape = float(np.mean(np.abs((y_true[nonzero] - test_preds[nonzero]) / y_true[nonzero])) * 100.0) if nonzero.any() else None
+
+        # Refit on full series for future horizon
+        full_model = Ridge(alpha=1.0)
+        full_model.fit(series_df[feature_cols], series_df[value_col])
+        in_sample_resid = series_df[value_col].to_numpy(dtype=float) - full_model.predict(series_df[feature_cols])
+        resid_std = float(np.std(in_sample_resid, ddof=1)) if len(in_sample_resid) > 1 else 0.0
+
+        last_period = series_df["period_dt"].iloc[-1]
+        offset = pd.DateOffset(weeks=1) if freq == "W" else pd.DateOffset(months=1)
+        future_rows: list[dict[str, Any]] = []
+        for step in range(1, horizon + 1):
+            fut_dt = last_period + offset * step
+            t_val = float(n - 1 + step)
+            m_sin = float(np.sin(2 * np.pi * fut_dt.month / 12.0))
+            m_cos = float(np.cos(2 * np.pi * fut_dt.month / 12.0))
+            pred = float(full_model.predict(pd.DataFrame([{"t": t_val, "month_sin": m_sin, "month_cos": m_cos}]))[0])
+            margin = 1.96 * resid_std * np.sqrt(1.0 + step / max(n, 1))
+            future_rows.append({
+                "period": fut_dt.strftime("%Y-%m-%d"),
+                "forecast": round(pred, 2),
+                "lower_95": round(pred - margin, 2),
+                "upper_95": round(pred + margin, 2),
+            })
+
+        return {
+            "status": "completed",
+            "date_column": date_col,
+            "value_column": value_col,
+            "frequency": "weekly" if freq == "W" else "monthly",
+            "historical": [
+                {"period": row["period_dt"].strftime("%Y-%m-%d"), "actual": round(float(row[value_col]), 2)}
+                for _, row in series_df.iterrows()
+            ],
+            "forecast": future_rows,
+            "model_performance": {
+                "model": "RidgeTrendSeasonal",
+                "train_periods": int(len(train_df)),
+                "test_periods": int(len(test_df)),
+                "mae": round(mae, 2),
+                "rmse": round(rmse, 2),
+                "mape_pct": round(mape, 2) if mape is not None else None,
+            },
+            "assumptions": [
+                "Assumes additive linear trend and annual seasonality.",
+                "Chronological holdout split used to prevent future data leakage.",
+            ],
+            "limitations": [
+                f"Based on {n} aggregated {('weekly' if freq == 'W' else 'monthly')} periods; sudden regime shifts are not modeled."
+            ],
+        }

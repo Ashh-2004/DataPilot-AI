@@ -1,0 +1,58 @@
+{
+  "title": "DataPilot AI — Enterprise Operational Overview",
+  "uid": "datapilot-overview",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "15s",
+  "panels": [
+    {
+      "id": 1,
+      "title": "System Health",
+      "type": "stat",
+      "gridPos": {"h": 4, "w": 4, "x": 0, "y": 0},
+      "targets": [{"expr": "datapilot_system_health", "legendFormat": "Health (1=OK)"}]
+    },
+    {
+      "id": 2,
+      "title": "API Requests / sec",
+      "type": "timeseries",
+      "gridPos": {"h": 6, "w": 10, "x": 4, "y": 0},
+      "targets": [{"expr": "sum(rate(datapilot_api_requests_total[5m])) by (endpoint)", "legendFormat": "{{endpoint}}"}]
+    },
+    {
+      "id": 3,
+      "title": "API Errors (4xx/5xx)",
+      "type": "timeseries",
+      "gridPos": {"h": 6, "w": 10, "x": 14, "y": 0},
+      "targets": [{"expr": "sum(rate(datapilot_api_errors_total[5m])) by (status)", "legendFormat": "HTTP {{status}}"}]
+    },
+    {
+      "id": 4,
+      "title": "Agent Stage Latency (p95)",
+      "type": "timeseries",
+      "gridPos": {"h": 6, "w": 8, "x": 0, "y": 6},
+      "targets": [{"expr": "histogram_quantile(0.95, sum(rate(datapilot_agent_latency_seconds_bucket[5m])) by (le, stage))", "legendFormat": "{{stage}}"}]
+    },
+    {
+      "id": 5,
+      "title": "AI Response & Upload Latency (p95)",
+      "type": "timeseries",
+      "gridPos": {"h": 6, "w": 8, "x": 8, "y": 6},
+      "targets": [
+        {"expr": "histogram_quantile(0.95, sum(rate(datapilot_ai_response_seconds_bucket[5m])) by (le))", "legendFormat": "AI /query p95"},
+        {"expr": "histogram_quantile(0.95, sum(rate(datapilot_upload_processing_seconds_bucket[5m])) by (le))", "legendFormat": "Upload p95"}
+      ]
+    },
+    {
+      "id": 6,
+      "title": "Anomalies & Workflow Failures",
+      "type": "timeseries",
+      "gridPos": {"h": 6, "w": 8, "x": 16, "y": 6},
+      "targets": [
+        {"expr": "increase(datapilot_anomalies_detected_total[15m])", "legendFormat": "Anomalies"},
+        {"expr": "increase(datapilot_workflow_failures_total[15m])", "legendFormat": "Workflow Failures"},
+        {"expr": "increase(datapilot_sql_retries_total[15m])", "legendFormat": "SQL Retries"}
+      ]
+    }
+  ]
+}

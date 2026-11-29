@@ -117,3 +117,31 @@ examples:
       GROUP BY year
       ORDER BY year
 
+  # ---- Multi-Table Joins ----
+  - question: "Total revenue by customer city"
+    sql: |
+      SELECT "customers"."city", SUM("orders"."total_amount") AS total_revenue
+      FROM "orders"
+      JOIN "customers" ON "orders"."customer_id" = "customers"."customer_id"
+      GROUP BY "customers"."city"
+      ORDER BY total_revenue DESC
+
+  - question: "Which product category generated the most revenue?"
+    sql: |
+      SELECT "products"."category", SUM("orders"."total_amount") AS total_revenue
+      FROM "orders"
+      JOIN "products" ON "orders"."product_id" = "products"."product_id"
+      GROUP BY "products"."category"
+      ORDER BY total_revenue DESC
+      LIMIT 1
+
+  - question: "List top 5 customers with their total spend"
+    sql: |
+      SELECT "customers"."customer_id", "customers"."first_name", "customers"."last_name", SUM("orders"."total_amount") AS total_spent
+      FROM "customers"
+      JOIN "orders" ON "customers"."customer_id" = "orders"."customer_id"
+      GROUP BY "customers"."customer_id", "customers"."first_name", "customers"."last_name"
+      ORDER BY total_spent DESC
+      LIMIT 5
+
+
