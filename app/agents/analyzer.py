@@ -52,15 +52,46 @@ class AnalyzerAgent:
                 "anomaly_result": {},
             }
 
-        if not results and state.get("answer") and state.get("error"):
+        if not results:
+            if state.get("answer") and state.get("error"):
+                return {
+                    "answer": state["answer"],
+                    "insight": state["answer"],
+                    "key_insights": state.get("key_insights", []),
+                    "limitations": state.get("limitations", []),
+                    "recommendations": [],
+                    "follow_up_questions": state.get("follow_up_questions", []),
+                    "sql_explanation": None,
+                    "ambiguity_warnings": state.get("ambiguity_warnings", []),
+                    "chart": None,
+                    "anomaly": False,
+                    "anomaly_details": None,
+                    "anomaly_result": {},
+                }
+
+            sql_explanation = self._explain_sql(state.get("final_sql"))
+            zero_row_analysis = self._build_grounded_analysis(
+                question=state.get("question", ""),
+                results=[],
+                columns=state.get("columns", []),
+                plan=plan,
+                state=state,
+                anomaly_result={},
+                sql_explanation=sql_explanation,
+            )
+            merged_limitations = list(dict.fromkeys(
+                list(state.get("limitations", []))
+                + list(state.get("ambiguity_warnings", []))
+                + list(zero_row_analysis.get("limitations", []))
+            ))[:5]
             return {
-                "answer": state["answer"],
-                "insight": state["answer"],
-                "key_insights": state.get("key_insights", []),
-                "limitations": state.get("limitations", []),
-                "recommendations": [],
-                "follow_up_questions": state.get("follow_up_questions", []),
-                "sql_explanation": None,
+                "answer": zero_row_analysis["answer"],
+                "insight": zero_row_analysis["answer"],
+                "key_insights": zero_row_analysis["key_insights"],
+                "limitations": merged_limitations,
+                "recommendations": zero_row_analysis["recommendations"],
+                "follow_up_questions": zero_row_analysis["follow_up_questions"],
+                "sql_explanation": sql_explanation,
                 "ambiguity_warnings": state.get("ambiguity_warnings", []),
                 "chart": None,
                 "anomaly": False,
@@ -663,24 +694,32 @@ class AnalyzerAgent:
         if len(results) >= 10_000:
             limitations.append("Results were capped at the 10,000-row safety limit.")
 
-        # Trend interpretation ONLY for time_comparison intent or explicit period columns
+        # Trend interpretation ONLY for time_comparison intent or explicit period columns when ordering is known
         trend_note = ""
         period_col = next((c for c in columns if any(k in c.lower() for k in ("period", "date", "month", "year", "time"))), None)
         if plan.get("intent") != "table_preview" and period_col and numeric_summary and len(results) >= 2 and (
             plan.get("intent") == "time_comparison" or period_col.lower() == "period"
         ):
+            order_dir = self._resolve_period_order(state.get("final_sql"), results, period_col)
             metric_col = next(iter(numeric_summary.keys()))
-            first_val = results[0].get(metric_col)
-            last_val = results[-1].get(metric_col)
-            if isinstance(first_val, (int, float)) and isinstance(last_val, (int, float)):
-                delta = last_val - first_val
-                direction = "increased" if delta > 0 else ("decreased" if delta < 0 else "remained flat")
-                pct = f" ({(delta / abs(first_val)) * 100:+.1f}%)" if first_val != 0 else ""
-                trend_note = (
-                    f"Across {len(results)} periods ({results[0].get(period_col)} to {results[-1].get(period_col)}), "
-                    f"`{metric_col}` {direction} from {first_val:,.2f} to {last_val:,.2f}{pct}."
+            if order_dir in ("asc", "desc"):
+                start_row, end_row = (results[0], results[-1]) if order_dir == "asc" else (results[-1], results[0])
+                first_val = start_row.get(metric_col)
+                last_val = end_row.get(metric_col)
+                if isinstance(first_val, (int, float)) and isinstance(last_val, (int, float)):
+                    delta = last_val - first_val
+                    direction = "increased" if delta > 0 else ("decreased" if delta < 0 else "remained flat")
+                    pct = f" ({(delta / abs(first_val)) * 100:+.1f}%)" if first_val != 0 else ""
+                    trend_note = (
+                        f"Across {len(results)} periods ({start_row.get(period_col)} to {end_row.get(period_col)}), "
+                        f"`{metric_col}` {direction} from {first_val:,.2f} to {last_val:,.2f}{pct}."
+                    )
+                    insights.append(trend_note)
+            else:
+                insights.append(
+                    f"Results span {len(results)} rows across `{period_col}`, ordered by a non-chronological metric; "
+                    "directional trend is not inferred without chronological ordering."
                 )
-                insights.append(trend_note)
 
         for col, stats in list(numeric_summary.items())[:2]:
             insights.append(
@@ -699,11 +738,12 @@ class AnalyzerAgent:
             top_row = max(
                 (r for r in results if isinstance(r.get(top_metric), (int, float))),
                 key=lambda r: float(r[top_metric]),
-                default=results[0],
+                default=None,
             )
-            recommendations.append(
-                f"Focus analysis on `{top_row.get(cat_col)}` which leads `{top_metric}` at {float(top_row.get(top_metric, 0)):,.2f}."
-            )
+            if top_row is not None and isinstance(top_row.get(top_metric), (int, float)):
+                recommendations.append(
+                    f"Focus analysis on `{top_row.get(cat_col)}` which leads `{top_metric}` at {float(top_row[top_metric]):,.2f}."
+                )
         if not recommendations:
             recommendations.append("Drill down into top segments or compare trends across time periods.")
 
@@ -726,6 +766,36 @@ class AnalyzerAgent:
                 "Explain the SQL query used for this answer",
             ],
         }
+
+    @staticmethod
+    def _resolve_period_order(
+        final_sql: str | None,
+        results: list[dict[str, Any]],
+        period_col: str,
+    ) -> str:
+        """Determine whether period_col is ordered 'asc', 'desc', or 'unordered'."""
+        if final_sql and final_sql.strip():
+            try:
+                stmt = sqlglot.parse_one(final_sql, read="duckdb")
+                order_node = stmt.find(exp.Order)
+                if order_node is not None and order_node.expressions:
+                    first_ordered = order_node.expressions[0]
+                    ordered_sql = first_ordered.this.sql(dialect="duckdb").lower()
+                    if period_col.lower() in ordered_sql:
+                        return "desc" if first_ordered.args.get("desc") else "asc"
+                    return "unordered"
+            except Exception:
+                pass
+
+        vals = [r.get(period_col) for r in results if r.get(period_col) is not None]
+        if len(vals) < 2:
+            return "unordered"
+        str_vals = [str(v) for v in vals]
+        if all(str_vals[i] <= str_vals[i + 1] for i in range(len(str_vals) - 1)):
+            return "asc"
+        if all(str_vals[i] >= str_vals[i + 1] for i in range(len(str_vals) - 1)):
+            return "desc"
+        return "unordered"
 
     @staticmethod
     def _chart_spec(results: list[dict[str, Any]], columns: list[str], question: str = "") -> dict[str, Any] | None:

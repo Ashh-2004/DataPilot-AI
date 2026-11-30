@@ -133,18 +133,6 @@ class ExecutorAgent:
                     "elapsed_ms": round(elapsed_ms, 2),
                 })
                 
-                # Check for suspicious empty results on answerable questions
-                if len(results) == 0 and attempt < MAX_RETRIES and self._seems_suspiciously_empty(clean_sql):
-                    LOGGER.info("Attempt %d returned 0 rows suspiciously; attempting query relaxation", attempt + 1)
-                    SQL_RETRY_COUNT.inc()
-                    current_sql = self._generate_sql(
-                        question,
-                        schema,
-                        attempt=attempt + 1,
-                        prev_error="Query returned 0 rows. The filter conditions may be too strict or case-sensitive.",
-                    )
-                    continue
-
                 # Query succeeded!
                 LOGGER.info(
                     "executor stage=query_complete attempt=%d rows=%d elapsed_ms=%.1f sql=%s",
@@ -207,13 +195,22 @@ class ExecutorAgent:
         user_tables = self.duckdb_tool.list_user_tables()
         tables_str = ", ".join([f'"{t}"' for t in user_tables]) if user_tables else "no table loaded"
         
-        # Strategy progression across retries
+        # Strategy progression across retries (always preserve user filters, joins, and groupings)
         if attempt == 1:
-            strategy = "STRATEGY: FIX THE SPECIFIC ERROR. Adjust column names, types, or DuckDB syntax."
+            strategy = (
+                "STRATEGY: FIX THE SPECIFIC ERROR. Adjust column names, table names, types, or DuckDB syntax "
+                "while strictly preserving all user-requested WHERE filters, JOINs, and GROUP BY clauses."
+            )
         elif attempt == 2:
-            strategy = "STRATEGY: SIMPLIFY THE QUERY. Remove complex subqueries or overly restrictive filters."
+            strategy = (
+                "STRATEGY: FIX SYNTAX AND QUALIFY IDENTIFIERS. Qualify ambiguous columns and fix joins/expressions "
+                "without removing or relaxing any user-requested WHERE filters, JOINs, or GROUP BY clauses."
+            )
         else:
-            strategy = "STRATEGY: RE-PLAN FROM SCRATCH. Write the simplest possible SELECT query that answers the question."
+            strategy = (
+                "STRATEGY: RE-PLAN CAREFULLY FROM SCHEMA. Write valid DuckDB SQL that strictly preserves "
+                "every filter, join, and grouping requested by the user."
+            )
 
         join_rules = ""
         if prev_error and any(k in prev_error.lower() for k in ["ambiguous", "binder", "missing join", "explosion", "cartesian"]):

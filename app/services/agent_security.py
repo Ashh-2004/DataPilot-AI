@@ -37,6 +37,7 @@ def sanitize_untrusted_data(
     def _clean_val(val: Any) -> Any:
         if isinstance(val, str):
             s = _CONTROL_CHARS_RE.sub("", val).replace("\r", " ").replace("\n", " ")
+            s = re.sub(r"</?\s*untrusted_data\s*>", "[TAG]", s, flags=re.IGNORECASE)
             if len(s) > max_cell_chars:
                 s = s[:max_cell_chars] + "..."
             return s

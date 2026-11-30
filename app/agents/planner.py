@@ -9,6 +9,8 @@ from typing import Any
 
 from langchain_ollama import ChatOllama
 from rapidfuzz import fuzz, process
+import sqlglot
+from sqlglot import exp
 
 from app.mcp.duckdb_tool import DuckDBTool
 from app.services.agent_security import sanitize_prompt_input, sanitize_untrusted_data, truncate_model_output
@@ -62,7 +64,9 @@ class PlannerAgent:
         # Step 1: Follow-up rewriting if conversation history exists
         rewritten_question = question
         if history:
-            rewritten_question = rewrite_followup(question, history, self.rewriter_llm)
+            rewritten_question = sanitize_prompt_input(
+                rewrite_followup(question, history, self.rewriter_llm)
+            ) or question
 
         # Load dataset_profile, dataset_classification, and data_sample from Redis / memory
         profile, classification, sample = self._load_cached_metadata()
@@ -266,7 +270,7 @@ When answering questions:
                 " where ", " between ", " after ", " before ", " greater than ", " less than ",
                 " above ", " below ", " join ", " across ", " compare ", " correlation ",
             )
-        ):
+        ) or re.search(r"\b(?:from|in|during|since|until|for)\s+\d{4}\b", q_lower):
             return None
 
         # Match explicitly mentioned tables
@@ -328,16 +332,24 @@ When answering questions:
         cols = table_cols.get(target_table, [])
 
         # 1. Table preview: "Show me the first 5 records of sales table"
-        if is_preview_phrase or (
-            matched_tables
-            and re.search(rf"\b(?:preview|sample)\s+(?:of\s+)?(?:the\s+)?{re.escape(target_table.lower())}\b", q_lower)
+        has_filter_clause = bool(re.search(r"\b(?:from|in|during|since|until|for)\s+\d{4}\b", q_lower))
+        if not has_filter_clause and (
+            is_preview_phrase
+            or (
+                matched_tables
+                and re.search(rf"\b(?:preview|sample)\s+(?:of\s+)?(?:the\s+)?{re.escape(target_table.lower())}\b", q_lower)
+            )
         ):
             if not any(
                 k in q_lower
                 for k in (" by ", "sum", "total", "average", "avg", "mean", "count", "min", "max", "minimum", "maximum", "group", "order by")
             ):
-                m_num = re.search(r"\b(\d+)\b", q_lower)
-                limit_n = max(1, min(int(m_num.group(1)), 1000)) if m_num else 5
+                m_limit = re.search(
+                    r"\b(?:first|top|last|limit)\s+(\d+)\b|\b(\d+)\s+(?:records|rows|entries|items|lines)\b",
+                    q_lower,
+                )
+                raw_limit = (m_limit.group(1) or m_limit.group(2)) if m_limit else None
+                limit_n = max(1, min(int(raw_limit), 1000)) if raw_limit else 5
                 return {
                     "intent": "table_preview",
                     "tables": [target_table],
@@ -366,7 +378,9 @@ When answering questions:
             agg_fn = "MAX"
         elif re.search(r"\b(?:count|how many)\b", q_lower) and not re.search(r"\b(?:sum|total|amount|revenue|sales)\b", q_lower):
             agg_fn = "COUNT"
-        elif re.search(r"\b(?:total|sum)\b", q_lower) or (" by " in q_lower and matched_tables):
+        elif re.search(r"\b(?:total|sum)\b", q_lower) or (
+            " by " in q_lower and re.search(r"\b(?:revenue|sales)\b", q_lower)
+        ):
             agg_fn = "SUM"
 
         if agg_fn is None:
@@ -392,11 +406,34 @@ When answering questions:
             (c for c in non_id_cols if re.search(rf"\b{re.escape(c.lower())}\b", q_lower) and c != group_col),
             None,
         )
-        if metric_col is None:
-            metric_col = next(
-                (c for c in non_id_cols if c != group_col and any(k in c.lower() for k in num_keywords)),
-                None,
+        if metric_col is None and agg_fn != "COUNT":
+            # Detect if the user explicitly asked for an unknown metric noun
+            m_unknown_metric = re.search(
+                r"\b(?:total|sum|average|avg|mean|minimum|min|maximum|max|lowest|highest|largest|smallest)\s+(?:of\s+)?([a-z][a-z0-9_]*)\b",
+                q_lower,
             )
+            requested_noun = m_unknown_metric.group(1) if m_unknown_metric else ""
+            generic_nouns = {"records", "rows", "entries", "items", "value", "amount", "sales", "revenue"}
+            if requested_noun and requested_noun not in generic_nouns and requested_noun != target_table.lower():
+                return {
+                    "intent": "clarification_needed",
+                    "tables": [target_table],
+                    "columns": [],
+                    "joins": [],
+                    "sql_hint": "",
+                    "clarification_message": (
+                        f"I could not find a metric named '{requested_noun}' in table '{target_table}'. "
+                        f"Available columns are: {', '.join(non_id_cols) or ', '.join(cols)}."
+                    ),
+                }
+            # Allow implicit revenue/amount fallback only when question asks about sales/revenue
+            if re.search(r"\b(?:sales|revenue)\b", q_lower):
+                metric_col = next(
+                    (c for c in non_id_cols if c != group_col and any(k in c.lower() for k in num_keywords)),
+                    None,
+                )
+            else:
+                return None
 
         if group_col:
             if agg_fn == "COUNT":
@@ -486,7 +523,8 @@ When answering questions:
             plan["joins"] = []
 
         # Check tables match actual tables
-        valid_tables = []
+        table_rewrites: dict[str, str] = {}
+        valid_tables: list[str] = []
         for t in plan["tables"]:
             if t in user_tables:
                 valid_tables.append(t)
@@ -494,8 +532,7 @@ When answering questions:
                 match = process.extractOne(t, user_tables, scorer=fuzz.ratio)
                 if match and match[1] >= 60:
                     valid_tables.append(match[0])
-                    if "sql_hint" in plan and plan["sql_hint"]:
-                        plan["sql_hint"] = re.sub(rf'\b"{t}"\b|\b{t}\b', f'"{match[0]}"', str(plan["sql_hint"]))
+                    table_rewrites[t] = match[0]
         plan["tables"] = valid_tables or [primary_table]
 
         # Multi-table join inference and repair
@@ -523,18 +560,49 @@ When answering questions:
                 sql = f'SELECT * FROM "{primary_table}" WHERE {clean_sql} LIMIT 500'
             else:
                 sql = f'SELECT * FROM "{primary_table}" LIMIT 500'
+        else:
+            sql = clean_sql
 
-        # 2. Ensure table names in SQL match actual existing user tables
-        for t in re.findall(r'FROM\s+["`]?([A-Za-z0-9_]+)["`]?', sql, re.IGNORECASE):
-            if t not in user_tables and user_tables:
-                sql = re.sub(rf'\b"{t}"\b|\b{t}\b', f'"{primary_table}"', sql)
-
-        # 3. Column fuzzy matching
+        # 2 & 3. AST-based table & column repair (preserves CTEs, aliases, and valid identifiers)
+        col_mapping: dict[str, str] = {}
         for t in plan["tables"]:
-            mapping = self.duckdb_tool.get_column_mapping(t)
+            mapping = self.duckdb_tool.get_column_mapping(t) or {}
             for raw_col, clean_col in mapping.items():
-                if raw_col != clean_col and raw_col in sql:
-                    sql = sql.replace(f'"{raw_col}"', f'"{clean_col}"').replace(raw_col, f'"{clean_col}"')
+                if raw_col and clean_col and raw_col != clean_col:
+                    col_mapping[raw_col] = clean_col
+
+        try:
+            stmt = sqlglot.parse_one(sql, read="duckdb")
+            cte_names = {cte.alias_or_name for cte in stmt.find_all(exp.CTE) if cte.alias_or_name}
+            ast_modified = False
+
+            for tbl_node in stmt.find_all(exp.Table):
+                tbl_name = tbl_node.name
+                if not tbl_name or tbl_name in cte_names or tbl_name in user_tables:
+                    continue
+                target: str | None = table_rewrites.get(tbl_name)
+                if target is None and user_tables:
+                    match = process.extractOne(tbl_name, user_tables, scorer=fuzz.ratio)
+                    if match and match[1] >= 60:
+                        target = match[0]
+                    else:
+                        target = primary_table
+                if target and target != tbl_name:
+                    tbl_node.set("this", exp.to_identifier(target, quoted=True))
+                    ast_modified = True
+
+            if col_mapping:
+                for col_node in stmt.find_all(exp.Column):
+                    col_name = col_node.name
+                    if col_name in col_mapping:
+                        col_node.set("this", exp.to_identifier(col_mapping[col_name], quoted=True))
+                        ast_modified = True
+
+            if ast_modified:
+                sql = stmt.sql(dialect="duckdb")
+        except Exception:
+            # Leave unparseable SQL untouched for ExecutorAgent EXPLAIN/retry handling
+            pass
 
         plan["sql_hint"] = sql
         return plan
