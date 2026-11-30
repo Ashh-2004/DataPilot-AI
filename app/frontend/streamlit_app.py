@@ -532,10 +532,17 @@ tab_chat, tab_dashboard, tab_sql, tab_ml, tab_report, tab_relations, tab_history
 def process_question(user_prompt: str) -> None:
     st.session_state.messages.append({"role": "user", "content": user_prompt})
 
-    history_payload = [
-        {"role": m["role"], "content": m["content"]}
-        for m in st.session_state.messages[-8:]
-    ]
+    history_payload: list[dict[str, str]] = []
+    for m in st.session_state.messages[-8:]:
+        h_item: dict[str, str] = {
+            "role": str(m.get("role", "user")),
+            "content": str(m.get("content", "")),
+        }
+        if m.get("role") == "assistant" and m.get("final_sql"):
+            h_item["final_sql"] = str(m["final_sql"])[:400]
+        if m.get("table_name"):
+            h_item["table_name"] = str(m["table_name"])[:100]
+        history_payload.append(h_item)
 
     with st.spinner("Analyzing data & generating insights..."):
         try:
@@ -549,8 +556,8 @@ def process_question(user_prompt: str) -> None:
             result: dict[str, Any] = res.json()
 
             answer_text = result.get("answer") or result.get("insight") or "No output generated."
-            key_insights = result.get("key_insights", [])
-            rows = result.get("results", [])
+            key_insights = result.get("key_insights") or []
+            rows = result.get("results") or []
             df = pd.DataFrame(rows) if rows else None
             chart = result.get("chart")
 
@@ -561,6 +568,11 @@ def process_question(user_prompt: str) -> None:
                 "chart": chart,
                 "key_insights": key_insights,
                 "final_sql": result.get("final_sql"),
+                "sql_explanation": result.get("sql_explanation"),
+                "recommendations": result.get("recommendations") or [],
+                "limitations": result.get("limitations") or [],
+                "anomaly": bool(result.get("anomaly", False)),
+                "anomaly_details": result.get("anomaly_details"),
                 "error": result.get("error"),
             }
             st.session_state.messages.append(assistant_msg)
@@ -620,13 +632,29 @@ with tab_chat:
                         )
             if msg.get("error"):
                 st.error(f"Execution error: {msg['error']}")
-            if msg.get("final_sql"):
-                with st.expander("🧾 Executed SQL", expanded=False):
-                    st.code(msg["final_sql"], language="sql")
-            if "key_insights" in msg and msg["key_insights"]:
+            anom_det = msg.get("anomaly_details")
+            if msg.get("anomaly") and isinstance(anom_det, dict):
+                st.warning(
+                    f"⚠️ Anomaly detected: {anom_det.get('anomaly_count', 0)} anomalous row(s) "
+                    f"(metric: `{anom_det.get('affected_metric') or 'numeric'}`, "
+                    f"severity: {anom_det.get('severity', 'medium')})."
+                )
+            if msg.get("final_sql") or msg.get("sql_explanation"):
+                with st.expander("🧾 Executed SQL & Explanation", expanded=False):
+                    if msg.get("final_sql"):
+                        st.code(msg["final_sql"], language="sql")
+                    if msg.get("sql_explanation"):
+                        st.markdown(msg["sql_explanation"])
+            if msg.get("key_insights"):
                 st.markdown("**💡 Key Insights:**")
                 for insight in msg["key_insights"]:
                     st.markdown(f"- {insight}")
+            if msg.get("recommendations"):
+                st.markdown("**🎯 Recommendations:**")
+                for rec in msg["recommendations"]:
+                    st.markdown(f"- {rec}")
+            if msg.get("limitations"):
+                st.caption("⚠️ Limitations: " + " | ".join(str(lim) for lim in msg["limitations"]))
 
     prompt = st.chat_input("Ask a question about your data...")
     if prompt and prompt.strip():
@@ -1697,6 +1725,11 @@ with tab_history:
                             "data_frame": snap_df,
                             "chart": item.get("chart"),
                             "key_insights": item.get("key_insights") or [],
+                            "final_sql": item.get("generated_sql"),
+                            "sql_explanation": item.get("sql_explanation"),
+                            "recommendations": item.get("recommendations") or [],
+                            "limitations": item.get("limitations") or [],
+                            "table_name": tbl,
                         })
                         st.success("Analysis reopened in the Chat Assistant tab!")
                 with act2:

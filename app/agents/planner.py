@@ -113,12 +113,17 @@ class PlannerAgent:
         det_plan = self._deterministic_plan(rewritten_question, user_tables, table_cols)
         if det_plan is not None:
             det_plan["explain_sql_requested"] = self._is_explain_sql_question(rewritten_question)
-            if det_plan.get("intent") == "clarification_needed":
+            if det_plan.get("intent") in ("clarification_needed", "schema_lookup"):
+                warnings = (
+                    [det_plan.get("clarification_message", "Please clarify which table to query.")]
+                    if det_plan.get("intent") == "clarification_needed"
+                    else []
+                )
                 return {
                     "question": rewritten_question,
                     "original_question": question,
                     "schema_context": schema,
-                    "ambiguity_warnings": [det_plan.get("clarification_message", "Please clarify which table to query.")],
+                    "ambiguity_warnings": warnings,
                     "plan": det_plan,
                 }
             return {
@@ -256,6 +261,41 @@ When answering questions:
         cl = col.lower().strip()
         return cl == "id" or cl.endswith("_id") or cl in ("orderid", "customerid", "productid", "userid", "recordid")
 
+    _NUMBER_WORDS: dict[str, int] = {
+        "one": 1, "two": 2, "three": 3, "four": 4, "five": 5,
+        "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10,
+        "eleven": 11, "twelve": 12, "thirteen": 13, "fourteen": 14, "fifteen": 15,
+        "sixteen": 16, "seventeen": 17, "eighteen": 18, "nineteen": 19,
+        "twenty": 20, "thirty": 30, "forty": 40, "fifty": 50, "hundred": 100,
+    }
+
+    @classmethod
+    def _extract_limit_number(cls, q_lower: str) -> int | None:
+        """Extract an explicit preview/limit count from digits or English number words."""
+        m_digit = re.search(
+            r"\b(?:first|top|last|limit)\s+(\d+)\b|\b(\d+)\s+(?:records|rows|entries|items|lines)\b",
+            q_lower,
+        )
+        if m_digit:
+            raw = m_digit.group(1) or m_digit.group(2)
+            return max(1, min(int(raw), 1000))
+
+        word_pat = "|".join(cls._NUMBER_WORDS.keys())
+        m_word = re.search(
+            rf"\b(?:first|top|last|limit)\s+({word_pat})(?:[-\s]+({word_pat}))?\b"
+            rf"|\b({word_pat})(?:[-\s]+({word_pat}))?\s+(?:records?|rows?|entr(?:y|ies)|items?|lines?)\b",
+            q_lower,
+        )
+        if m_word:
+            w1 = m_word.group(1) or m_word.group(3)
+            w2 = m_word.group(2) or m_word.group(4)
+            val = cls._NUMBER_WORDS.get(w1, 0)
+            if w2 and w2 in cls._NUMBER_WORDS and cls._NUMBER_WORDS[w2] < 10:
+                val += cls._NUMBER_WORDS[w2]
+            if val > 0:
+                return max(1, min(val, 1000))
+        return None
+
     @classmethod
     def _deterministic_plan(
         cls,
@@ -296,11 +336,66 @@ When answering questions:
 
         target_table: str | None = matched_tables[0] if len(matched_tables) == 1 else None
 
+        # Check if schema lookup request (handled deterministically without DESCRIBE/information_schema)
+        is_schema_phrase = bool(
+            re.search(r"\b(?:schema|columns|fields|structure)\b", q_lower)
+            or re.search(r"\bdescribe\s+(?:the\s+)?[a-z0-9_]+(?:\s+table)?\b", q_lower)
+        )
+        if is_schema_phrase and not any(k in q_lower for k in (" by ", "sum", "total", "average", "avg", "count", "how many")):
+            # If user explicitly named a table that does not exist, ask for clarification
+            m_named_tbl = re.search(
+                r"\b(?:of|in|for|describe)\s+(?:the\s+)?([a-z0-9_]+)(?:\s+table)?\b",
+                q_lower,
+            )
+            named_tok = m_named_tbl.group(1) if m_named_tbl else ""
+            if (
+                named_tok
+                and named_tok not in {"table", "dataset", "data", "database", "this", "the", "my", "our"}
+                and not any(t.lower() == named_tok or t.lower().rstrip("s") == named_tok.rstrip("s") for t in user_tables)
+            ):
+                return {
+                    "intent": "clarification_needed",
+                    "tables": [],
+                    "columns": [],
+                    "joins": [],
+                    "sql_hint": "",
+                    "clarification_message": (
+                        f"Table '{named_tok}' was not found. Available tables: {', '.join(user_tables)}."
+                    ),
+                }
+            if target_table is not None:
+                cols_list = table_cols.get(target_table, [])
+                cols_formatted = ", ".join(f"`{c}`" for c in cols_list) if cols_list else "none"
+                return {
+                    "intent": "schema_lookup",
+                    "tables": [target_table],
+                    "columns": cols_list,
+                    "joins": [],
+                    "sql_hint": "",
+                    "schema_message": (
+                        f"Table **`{target_table}`** has **{len(cols_list)}** column(s): {cols_formatted}."
+                    ),
+                }
+            if len(user_tables) > 1:
+                return {
+                    "intent": "clarification_needed",
+                    "tables": [],
+                    "columns": [],
+                    "joins": [],
+                    "sql_hint": "",
+                    "clarification_message": (
+                        f"Multiple tables are available ({', '.join(user_tables)}). "
+                        "Which table's schema would you like to inspect?"
+                    ),
+                }
+
         # Check if preview or count request without table name when multiple tables exist
+        word_pat = "|".join(cls._NUMBER_WORDS.keys())
+        num_token = rf"(?:\d+|(?:{word_pat})(?:[-\s]+(?:{word_pat}))?)"
         is_preview_phrase = bool(
-            re.search(r"\b(?:first|top)\s+\d+\s+(?:records|rows|entries|items|lines)\b", q_lower)
-            or re.search(r"\b(?:show|display|get|give|list|fetch|view|print)\s+(?:me\s+)?(?:the\s+)?(?:first|top)?\s*\d+\s+(?:records|rows|entries|items|lines)\b", q_lower)
-            or re.search(r"\b(?:preview|sample)\s+(?:of\s+)?(?:the\s+)?(?:table|data|dataset|records|rows)\b", q_lower)
+            re.search(rf"\b(?:first|top)\s+{num_token}\s+(?:records?|rows?|entr(?:y|ies)|items?|lines?)\b", q_lower)
+            or re.search(rf"\b(?:show|display|get|give|list|fetch|view|print)\s+(?:me\s+)?(?:the\s+)?(?:first|top)?\s*{num_token}\s+(?:records?|rows?|entr(?:y|ies)|items?|lines?)\b", q_lower)
+            or re.search(r"\b(?:preview|sample)\s+(?:of\s+)?(?:the\s+)?(?:table|data|dataset|records?|rows?)\b", q_lower)
         )
         is_count_phrase = bool(
             re.search(r"\bhow\s+many\s+(?:records|rows|entries|items)\b", q_lower)
@@ -352,12 +447,7 @@ When answering questions:
                 k in q_lower
                 for k in (" by ", "sum", "total", "average", "avg", "mean", "count", "min", "max", "minimum", "maximum", "group", "order by")
             ):
-                m_limit = re.search(
-                    r"\b(?:first|top|last|limit)\s+(\d+)\b|\b(\d+)\s+(?:records|rows|entries|items|lines)\b",
-                    q_lower,
-                )
-                raw_limit = (m_limit.group(1) or m_limit.group(2)) if m_limit else None
-                limit_n = max(1, min(int(raw_limit), 1000)) if raw_limit else 5
+                limit_n = cls._extract_limit_number(q_lower) or 5
                 return {
                     "intent": "table_preview",
                     "tables": [target_table],

@@ -76,11 +76,15 @@ class ExecutorAgent:
         from app.api.main import SQL_FAILURE_COUNT, SQL_RETRY_COUNT
 
         plan = state.get("plan", {})
-        if plan.get("intent") == "clarification_needed":
-            msg = plan.get("clarification_message", "Could you please clarify which table you would like to query?")
+        if plan.get("intent") in ("clarification_needed", "schema_lookup"):
+            msg = (
+                plan.get("schema_message")
+                or plan.get("clarification_message")
+                or "Could you please clarify which table you would like to query?"
+            )
             return {
                 "results": [],
-                "columns": [],
+                "columns": list(plan.get("columns", [])) if plan.get("intent") == "schema_lookup" else [],
                 "final_sql": None,
                 "sql_attempts": [],
                 "retry_count": 0,

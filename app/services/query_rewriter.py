@@ -35,14 +35,19 @@ def rewrite_followup(
         return safe_question
 
     recent = history[-4:]  # Last 2 turns (user + assistant)
-    sanitized_history = [
-        {
+    sanitized_history = []
+    for msg in recent:
+        if not isinstance(msg, dict):
+            continue
+        entry: dict[str, str] = {
             "role": "assistant" if str(msg.get("role", "")).lower() == "assistant" else "user",
             "content": sanitize_prompt_input(str(msg.get("content", "")), max_chars=500),
         }
-        for msg in recent
-        if isinstance(msg, dict)
-    ]
+        if msg.get("final_sql"):
+            entry["previous_sql_context"] = sanitize_prompt_input(str(msg["final_sql"]), max_chars=400)
+        if msg.get("table_name"):
+            entry["table_name"] = sanitize_prompt_input(str(msg["table_name"]), max_chars=100)
+        sanitized_history.append(entry)
     if not sanitized_history:
         return safe_question
 

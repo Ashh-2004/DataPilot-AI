@@ -45,7 +45,7 @@ class AnalyzerAgent:
         
         # If executor already generated a clarification or graceful fallback, preserve it
         plan = state.get("plan", {})
-        if plan.get("intent") == "clarification_needed" and state.get("answer"):
+        if plan.get("intent") in ("clarification_needed", "schema_lookup") and state.get("answer"):
             return {
                 "answer": state["answer"],
                 "insight": state["answer"],
