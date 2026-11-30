@@ -5,6 +5,7 @@ import os
 import time
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 import openpyxl
 import pandas as pd
@@ -14,6 +15,29 @@ import requests
 import streamlit as st
 
 API_URL = os.getenv("API_URL", "http://localhost:8000")
+
+
+def build_browser_ws_url(public_api_url: str | None = None, internal_api_url: str | None = None) -> str | None:
+    """Construct a browser-safe WebSocket URL from PUBLIC_API_URL without falling back to Docker internal hosts."""
+    raw = (public_api_url if public_api_url is not None else os.getenv("PUBLIC_API_URL", "")).strip()
+    if not raw:
+        fallback = (internal_api_url if internal_api_url is not None else os.getenv("API_URL", API_URL)).strip()
+        parsed_fb = urlparse(fallback)
+        if parsed_fb.scheme.lower() in {"http", "https"} and parsed_fb.hostname in {"localhost", "127.0.0.1", "::1"}:
+            raw = fallback
+        else:
+            return None
+
+    parsed = urlparse(raw)
+    scheme = parsed.scheme.lower()
+    if scheme not in {"http", "https"} or not parsed.netloc or not parsed.hostname:
+        return None
+    if parsed.hostname.lower() == "api":
+        return None
+
+    ws_scheme = "wss" if scheme == "https" else "ws"
+    base_path = parsed.path.rstrip("/")
+    return f"{ws_scheme}://{parsed.netloc}{base_path}/ws/events"
 
 
 def get_api_headers(admin: bool = False) -> dict[str, str]:
@@ -1838,8 +1862,11 @@ with tab_activity:
     if os.getenv("DATAPILOT_API_KEY", "").strip():
         st.info("🔒 API authentication is enabled. Live events are streamed securely via the server-side activity feed below without exposing API credentials to the browser.")
     else:
-        ws_url = API_URL.replace("https://", "wss://").replace("http://", "ws://") + "/ws/events"
-        components.html(
+        ws_url = build_browser_ws_url()
+        if not ws_url:
+            st.info("ℹ️ Live browser WebSocket stream is unavailable (`PUBLIC_API_URL` is missing or invalid). Using server-side activity polling below.")
+        else:
+            components.html(
             f"""
         <div style="font-family: sans-serif; background: #1e222d; color: #e0e6ed; border: 1px solid #2a2f3d; border-radius: 10px; padding: 12px;">
             <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
@@ -1899,8 +1926,8 @@ with tab_activity:
         }})();
         </script>
         """,
-            height=240,
-        )
+                height=240,
+            )
 
     ev_c1, ev_c2 = st.columns([3, 1])
     with ev_c1:

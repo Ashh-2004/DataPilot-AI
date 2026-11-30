@@ -4,6 +4,7 @@ import json
 import logging
 import re
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -223,10 +224,16 @@ class DuckDBTool:
                 timer = threading.Timer(timeout, connection.interrupt)
                 timer.daemon = True
                 timer.start()
+                started = time.perf_counter()
                 try:
                     frame = connection.execute(validated_sql).fetchdf()
                 finally:
                     timer.cancel()
+                    try:
+                        from app.api.main import SQL_EXECUTION_LATENCY
+                        SQL_EXECUTION_LATENCY.observe(time.perf_counter() - started)
+                    except Exception:
+                        pass
         return frame_to_serializable_records(frame)
 
     def explain_query(self, sql: str, timeout_seconds: float | None = None) -> str | None:

@@ -5,9 +5,11 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 import json
 import logging
+import os
 import threading
 import uuid
 from typing import Any
+from urllib.parse import urlparse
 
 import duckdb
 import pandas as pd
@@ -456,6 +458,24 @@ class AutomationService:
                 rows = conn.execute(f"SELECT {', '.join(cols)} FROM _scheduled_reports ORDER BY created_at DESC").fetchall()
         return [dict(zip(cols, r)) for r in rows]
 
+    def _resolve_reports_webhook_url(self) -> tuple[str | None, str | None]:
+        """Resolve and validate the dedicated reports webhook URL without falling back to the anomaly webhook."""
+        raw = (
+            os.getenv("N8N_REPORTS_WEBHOOK_URL", "").strip()
+            or getattr(self.alert_router, "reports_webhook_url", "").strip()
+        )
+        if not raw:
+            legacy = (getattr(self.alert_router, "webhook_url", "") or "").strip()
+            if legacy and "datapilot-reports" in legacy.lower():
+                raw = legacy
+            else:
+                return None, "N8N_REPORTS_WEBHOOK_URL not configured"
+
+        parsed = urlparse(raw)
+        if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
+            return None, "N8N_REPORTS_WEBHOOK_URL is invalid"
+        return raw, None
+
     def execute_schedule(
         self,
         schedule_id: str,
@@ -478,19 +498,24 @@ class AutomationService:
             summary = self.generate_executive_summary(
                 df, table_name=tbl, metric_col=sched.get("value_col"), date_col=sched.get("date_col")
             )
-            notif = self.alert_router.send_payload(
-                {
-                    "schedule_id": schedule_id,
-                    "run_id": run_id,
-                    "table_name": tbl,
-                    "frequency": sched["frequency"],
-                    "recipient": sched.get("recipient", ""),
-                    "executive_summary": summary["summary_text"],
-                    "recommendations": summary["recommendations"],
-                },
-                notification_type="report_delivery",
-                dedup_key=f"sched:{schedule_id}:{now_dt.strftime('%Y-%m-%d-%H')}",
-            )
+            reports_url, url_err = self._resolve_reports_webhook_url()
+            if url_err or not reports_url:
+                notif = {"status": "skipped", "reason": url_err or "N8N_REPORTS_WEBHOOK_URL not configured", "attempts": 0}
+            else:
+                notif = self.alert_router.send_payload(
+                    {
+                        "schedule_id": schedule_id,
+                        "run_id": run_id,
+                        "table_name": tbl,
+                        "frequency": sched["frequency"],
+                        "recipient": sched.get("recipient", ""),
+                        "executive_summary": summary["summary_text"],
+                        "recommendations": summary["recommendations"],
+                    },
+                    notification_type="report_delivery",
+                    dedup_key=f"sched:{schedule_id}:{now_dt.strftime('%Y-%m-%d-%H')}",
+                    webhook_url=reports_url,
+                )
             status = "completed"
             err = None
             if publisher is not None:
@@ -506,10 +531,16 @@ class AutomationService:
             summary = {}
             err = str(exc)
             status = "failed"
+            try:
+                from app.api.main import WORKFLOW_FAILURE_COUNT
+                WORKFLOW_FAILURE_COUNT.inc()
+            except Exception:
+                pass
             notif = self.alert_router.send_payload(
                 {"schedule_id": schedule_id, "table_name": tbl, "error": err},
                 notification_type="workflow_failure",
                 dedup_key=f"sched_fail:{schedule_id}:{now_dt.strftime('%Y-%m-%d-%H')}",
+                count_failure=False,
             )
 
         next_run = _next_run_iso(sched["frequency"], now_dt)

@@ -3,6 +3,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
+    restart: unless-stopped
     command: uvicorn app.api.main:app --host 0.0.0.0 --port 8000
     env_file:
       - path: .env
@@ -13,6 +14,9 @@ services:
       DUCKDB_PATH: /app/data/datapilot.duckdb
       NEO4J_URI: bolt://neo4j:7687
       REDIS_URL: redis://redis:6379/0
+      N8N_WEBHOOK_URL: ${N8N_WEBHOOK_URL:-http://n8n:5678/webhook/datapilot-anomaly}
+      N8N_REPORTS_WEBHOOK_URL: ${N8N_REPORTS_WEBHOOK_URL:-http://n8n:5678/webhook/datapilot-reports}
+      N8N_WEBHOOK_SECRET: ${N8N_WEBHOOK_SECRET:-}
     volumes:
       - duckdb_data:/app/data
       - ./data:/app/seed-data:ro
@@ -22,7 +26,7 @@ services:
       neo4j:
         condition: service_healthy
       redis:
-        condition: service_started
+        condition: service_healthy
       ollama:
         condition: service_started
     healthcheck:
@@ -35,6 +39,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
+    restart: unless-stopped
     command: streamlit run app/frontend/streamlit_app.py --server.address 0.0.0.0 --server.port 8501
     env_file:
       - path: .env
@@ -42,13 +47,21 @@ services:
     environment:
       PYTHONPATH: /app
       API_URL: http://api:8000
+      PUBLIC_API_URL: ${PUBLIC_API_URL:-http://localhost:8000}
     ports:
       - "8501:8501"
     depends_on:
-      - api
+      api:
+        condition: service_healthy
+    healthcheck:
+      test: [ "CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8501/_stcore/health', timeout=3)" ]
+      interval: 15s
+      timeout: 5s
+      retries: 5
 
   neo4j:
     image: neo4j:5.26-community
+    restart: unless-stopped
     environment:
       NEO4J_AUTH: neo4j/${NEO4J_PASSWORD:-datapilot}
     volumes:
@@ -65,11 +78,18 @@ services:
 
   redis:
     image: redis:7.4-alpine
+    restart: unless-stopped
     volumes:
       - redis_data:/data
+    healthcheck:
+      test: [ "CMD", "redis-cli", "ping" ]
+      interval: 10s
+      timeout: 3s
+      retries: 5
 
   ollama:
     image: ollama/ollama:0.5.4
+    restart: unless-stopped
     volumes:
       - ollama_data:/root/.ollama
     ports:
@@ -77,16 +97,25 @@ services:
 
   n8n:
     image: n8nio/n8n:1.74.1
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
     environment:
-      N8N_SECURE_COOKIE: "false"
+      N8N_SECURE_COOKIE: ${N8N_SECURE_COOKIE:-false}
       N8N_BASIC_AUTH_ACTIVE: "false"
+      N8N_WEBHOOK_SECRET: ${N8N_WEBHOOK_SECRET:-}
+    entrypoint: [ "tini", "--", "/bin/sh", "/provision/provision.sh" ]
     volumes:
       - n8n_data:/home/node/.n8n
+      - ./infra/n8n/workflows:/workflows:ro
+      - ./infra/n8n/provision.sh:/provision/provision.sh:ro
     ports:
       - "127.0.0.1:5678:5678"
 
   prometheus:
     image: prom/prometheus:v3.1.0
+    restart: unless-stopped
     volumes:
       - ./infra/prometheus.yml:/etc/prometheus/prometheus.yml:ro
     ports:
@@ -96,6 +125,7 @@ services:
 
   grafana:
     image: grafana/grafana:11.4.0
+    restart: unless-stopped
     volumes:
       - grafana_data:/var/lib/grafana
       - ./infra/grafana/provisioning:/etc/grafana/provisioning:ro

@@ -128,7 +128,10 @@ When `DATAPILOT_API_KEY` is set in `.env`:
   ```
 - **DuckDB Restore**: Stop `api`, copy the backup file back into `/data/datapilot.duckdb`, ensure `datapilot:datapilot` ownership, and start `api`.
 - **Restart & Interrupted-Job Recovery**: Upload jobs (`_upload_jobs`) and previews (`_upload_previews`) are persisted in DuckDB. On startup, `api` automatically marks any stale `queued`/`running` jobs from an interrupted process as `failed`.
-- **n8n Activation**: Import templates from `infra/n8n/workflows/` in the n8n UI, configure Slack/SMTP credentials, activate the workflow, and set `N8N_WEBHOOK_URL` + `N8N_WEBHOOK_SECRET` in `.env`.
+- **n8n Setup & Activation**:
+  1. Set a shared `N8N_WEBHOOK_SECRET` in `.env` (propagated to both `api` and `n8n` in Docker Compose; `N8N_WEBHOOK_URL` and `N8N_REPORTS_WEBHOOK_URL` default to the internal `n8n:5678` webhook paths in Compose, and `N8N_SECURE_COOKIE` defaults to `false` for local HTTP).
+  2. On `docker compose up`, `n8n` automatically runs `infra/n8n/provision.sh` to import `datapilot_alerts.json` and `datapilot_scheduled_reports.json` into `n8n_data` if not already present (idempotent; existing user-managed workflows and credentials are never overwritten, and workflows remain inactive by default).
+  3. Open the local-only n8n UI at `http://localhost:5678`, configure Slack/SMTP credentials on the imported workflows, verify the `Validate Webhook Secret` check, and activate each workflow manually.
 
 ---
 

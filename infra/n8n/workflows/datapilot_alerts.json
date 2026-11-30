@@ -5,13 +5,64 @@
       "parameters": {
         "httpMethod": "POST",
         "path": "datapilot-anomaly",
-        "responseMode": "onReceived",
+        "responseMode": "responseNode",
         "options": {}
       },
       "name": "DataPilot Webhook",
       "type": "n8n-nodes-base.webhook",
       "typeVersion": 2,
       "position": [240, 300]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "secret-configured",
+              "leftValue": "={{ $env.N8N_WEBHOOK_SECRET }}",
+              "rightValue": "",
+              "operator": {
+                "type": "string",
+                "operation": "notEmpty"
+              }
+            },
+            {
+              "id": "secret-matches",
+              "leftValue": "={{ $json.headers['x-datapilot-webhook-secret'] }}",
+              "rightValue": "={{ $env.N8N_WEBHOOK_SECRET }}",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "name": "Validate Webhook Secret",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [440, 300]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={\"status\": \"unauthorized\", \"message\": \"Invalid or missing webhook secret\"}",
+        "options": {
+          "responseCode": 401
+        }
+      },
+      "name": "Respond Unauthorized",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [660, 560]
     },
     {
       "parameters": {
@@ -48,7 +99,113 @@
       "name": "Route Notification Type",
       "type": "n8n-nodes-base.switch",
       "typeVersion": 3,
-      "position": [480, 300]
+      "position": [680, 260]
+    },
+    {
+      "parameters": {
+        "channel": "#datapilot-alerts",
+        "text": "={{ '[DataPilot ' + ($json.body.severity || 'info').toUpperCase() + '] ' + ($json.body.trigger_reason || $json.body.explanation || 'Alert') }}"
+      },
+      "name": "Critical KPI Slack Alert",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2,
+      "position": [940, 40],
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "subject": "={{ 'DataPilot Critical Alert: ' + ($json.body.table_name || 'Dataset') }}",
+        "text": "={{ $json.body.executive_summary || $json.body.explanation || 'See DataPilot dashboard.' }}"
+      },
+      "name": "Critical KPI Email Alert",
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2,
+      "position": [940, 200],
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "return [{ json: { channel: 'slack', delivery_ok: true } }];"
+      },
+      "name": "Critical KPI Slack OK",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1160, 0]
+    },
+    {
+      "parameters": {
+        "jsCode": "return [{ json: { channel: 'slack', delivery_ok: false } }];"
+      },
+      "name": "Critical KPI Slack Failed",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1160, 100]
+    },
+    {
+      "parameters": {
+        "jsCode": "return [{ json: { channel: 'email', delivery_ok: true } }];"
+      },
+      "name": "Critical KPI Email OK",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1160, 180]
+    },
+    {
+      "parameters": {
+        "jsCode": "return [{ json: { channel: 'email', delivery_ok: false } }];"
+      },
+      "name": "Critical KPI Email Failed",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1160, 280]
+    },
+    {
+      "parameters": {
+        "mode": "append"
+      },
+      "name": "Merge Critical KPI",
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 3,
+      "position": [1400, 120]
+    },
+    {
+      "parameters": {
+        "jsCode": "const items = $input.all();\nconst allOk = items.length === 2 && items.every((item) => item.json.delivery_ok === true);\nreturn [{ json: { all_ok: allOk } }];"
+      },
+      "name": "Check Critical KPI Delivery",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1620, 120]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "all-deliveries-ok",
+              "leftValue": "={{ $json.all_ok }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "name": "All Critical KPI Deliveries Succeeded",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [1840, 120]
     },
     {
       "parameters": {
@@ -58,7 +215,8 @@
       "name": "Slack Alert",
       "type": "n8n-nodes-base.slack",
       "typeVersion": 2,
-      "position": [760, 200]
+      "position": [940, 480],
+      "onError": "continueErrorOutput"
     },
     {
       "parameters": {
@@ -68,18 +226,99 @@
       "name": "Email Alert",
       "type": "n8n-nodes-base.emailSend",
       "typeVersion": 2,
-      "position": [760, 400]
+      "position": [940, 340],
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={\"status\": \"delivered\"}",
+        "options": {
+          "responseCode": 200
+        }
+      },
+      "name": "Respond Delivered",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [2080, 240]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={\"status\": \"error\", \"message\": \"Downstream alert delivery failed\"}",
+        "options": {
+          "responseCode": 502
+        }
+      },
+      "name": "Respond Delivery Error",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [2080, 420]
     }
   ],
   "connections": {
     "DataPilot Webhook": {
-      "main": [[{"node": "Route Notification Type", "type": "main", "index": 0}]]
+      "main": [[{"node": "Validate Webhook Secret", "type": "main", "index": 0}]]
+    },
+    "Validate Webhook Secret": {
+      "main": [
+        [{"node": "Route Notification Type", "type": "main", "index": 0}],
+        [{"node": "Respond Unauthorized", "type": "main", "index": 0}]
+      ]
     },
     "Route Notification Type": {
       "main": [
-        [{"node": "Slack Alert", "type": "main", "index": 0}, {"node": "Email Alert", "type": "main", "index": 0}],
+        [{"node": "Critical KPI Slack Alert", "type": "main", "index": 0}, {"node": "Critical KPI Email Alert", "type": "main", "index": 0}],
         [{"node": "Email Alert", "type": "main", "index": 0}],
         [{"node": "Slack Alert", "type": "main", "index": 0}]
+      ]
+    },
+    "Critical KPI Slack Alert": {
+      "main": [
+        [{"node": "Critical KPI Slack OK", "type": "main", "index": 0}],
+        [{"node": "Critical KPI Slack Failed", "type": "main", "index": 0}]
+      ]
+    },
+    "Critical KPI Email Alert": {
+      "main": [
+        [{"node": "Critical KPI Email OK", "type": "main", "index": 0}],
+        [{"node": "Critical KPI Email Failed", "type": "main", "index": 0}]
+      ]
+    },
+    "Critical KPI Slack OK": {
+      "main": [[{"node": "Merge Critical KPI", "type": "main", "index": 0}]]
+    },
+    "Critical KPI Slack Failed": {
+      "main": [[{"node": "Merge Critical KPI", "type": "main", "index": 0}]]
+    },
+    "Critical KPI Email OK": {
+      "main": [[{"node": "Merge Critical KPI", "type": "main", "index": 1}]]
+    },
+    "Critical KPI Email Failed": {
+      "main": [[{"node": "Merge Critical KPI", "type": "main", "index": 1}]]
+    },
+    "Merge Critical KPI": {
+      "main": [[{"node": "Check Critical KPI Delivery", "type": "main", "index": 0}]]
+    },
+    "Check Critical KPI Delivery": {
+      "main": [[{"node": "All Critical KPI Deliveries Succeeded", "type": "main", "index": 0}]]
+    },
+    "All Critical KPI Deliveries Succeeded": {
+      "main": [
+        [{"node": "Respond Delivered", "type": "main", "index": 0}],
+        [{"node": "Respond Delivery Error", "type": "main", "index": 0}]
+      ]
+    },
+    "Slack Alert": {
+      "main": [
+        [{"node": "Respond Delivered", "type": "main", "index": 0}],
+        [{"node": "Respond Delivery Error", "type": "main", "index": 0}]
+      ]
+    },
+    "Email Alert": {
+      "main": [
+        [{"node": "Respond Delivered", "type": "main", "index": 0}],
+        [{"node": "Respond Delivery Error", "type": "main", "index": 0}]
       ]
     }
   },

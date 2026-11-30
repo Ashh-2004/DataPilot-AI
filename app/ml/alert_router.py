@@ -22,6 +22,7 @@ class AlertRouter:
         """Load webhook URL, auth secret, timeout, retry, and dedup settings from environment."""
         load_dotenv()
         self.webhook_url = os.getenv("N8N_WEBHOOK_URL", "").strip()
+        self.reports_webhook_url = os.getenv("N8N_REPORTS_WEBHOOK_URL", "").strip()
         self.webhook_secret = os.getenv("N8N_WEBHOOK_SECRET", "").strip()
         self.timeout = float(os.getenv("N8N_WEBHOOK_TIMEOUT_SECONDS", "5"))
         self.max_retries = int(os.getenv("N8N_MAX_RETRIES", "3"))
@@ -47,6 +48,7 @@ class AlertRouter:
         notification_type: str = "anomaly_alert",
         dedup_key: str | None = None,
         webhook_url: str | None = None,
+        count_failure: bool = True,
     ) -> dict[str, Any]:
         """Post a structured payload to n8n with authentication headers, deduplication, and retries."""
         target_url = (webhook_url or self.webhook_url or "").strip()
@@ -86,6 +88,12 @@ class AlertRouter:
                 if attempt < self.max_retries:
                     time.sleep(min(0.25 * (2 ** (attempt - 1)), 2.0))
 
+        if count_failure:
+            try:
+                from app.api.main import WORKFLOW_FAILURE_COUNT
+                WORKFLOW_FAILURE_COUNT.inc()
+            except Exception:
+                pass
         return {
             "status": "failed",
             "attempts": max(1, self.max_retries),
