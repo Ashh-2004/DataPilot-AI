@@ -136,7 +136,10 @@ def clean_dataset(df: pd.DataFrame, source_name: str) -> CleaningResult:
         col_mapping[orig_col] = clean_name
 
     # Align columns from intermediate_df or original df
-    cleaned_df = pd.DataFrame()
+    if databroom_success and len(intermediate_df) == len(df) and not intermediate_df.index.equals(df.index):
+        intermediate_df = intermediate_df.copy()
+        intermediate_df.index = df.index
+    cleaned_df = pd.DataFrame(index=intermediate_df.index)
     for orig_col, clean_col in zip(original_columns, cleaned_col_names):
         # Check if databroom dropped this column
         is_dropped = False
@@ -152,14 +155,22 @@ def clean_dataset(df: pd.DataFrame, source_name: str) -> CleaningResult:
             else:
                 is_dropped = True
         else:
-            cleaned_df[clean_col] = intermediate_df[orig_col] if orig_col in intermediate_df.columns else df[orig_col]
+            if orig_col in intermediate_df.columns:
+                cleaned_df[clean_col] = intermediate_df[orig_col]
+            elif intermediate_df.index.isin(df.index).all():
+                cleaned_df[clean_col] = df.loc[intermediate_df.index, orig_col]
+            else:
+                cleaned_df[clean_col] = df[orig_col].iloc[:len(intermediate_df)].to_numpy()
 
         # --- Step 4: Safety check on column dropping (>50% populated) ------
         if is_dropped:
             pop_rate = df[orig_col].notna().mean()
             if pop_rate >= MIN_COLUMN_POPULATED_FRACTION:
-                # Safety guard: restore column
-                cleaned_df[clean_col] = df[orig_col]
+                # Safety guard: restore column aligned to intermediate_df rows
+                if intermediate_df.index.isin(df.index).all():
+                    cleaned_df[clean_col] = df.loc[intermediate_df.index, orig_col]
+                else:
+                    cleaned_df[clean_col] = df[orig_col].iloc[:len(intermediate_df)].to_numpy()
                 warnings.append(
                     f"Column '{orig_col}' was restored (was {pop_rate:.0%} populated, "
                     f"above the 50% safety threshold)."
@@ -169,10 +180,12 @@ def clean_dataset(df: pd.DataFrame, source_name: str) -> CleaningResult:
                 LOGGER.info("Dropped sparse column %s for %s (populated %.1f%%)", orig_col, source_name, pop_rate * 100)
 
     # --- Step 5: Post-clean row & whitespace hygiene -----------------------
-    # Strip whitespace from text columns
+    # Strip whitespace from text columns; convert whitespace-only strings to NaN for empty-row detection
     text_cols_stripped = list(cleaned_df.select_dtypes(include=["object", "string"]).columns)
     for col in text_cols_stripped:
-        cleaned_df[col] = cleaned_df[col].map(lambda x: x.strip() if isinstance(x, str) else x)
+        cleaned_df[col] = cleaned_df[col].map(
+            lambda x: (x.strip() or None) if isinstance(x, str) else x
+        )
     if text_cols_stripped:
         audit_trail.append({
             "step": "whitespace_trim",

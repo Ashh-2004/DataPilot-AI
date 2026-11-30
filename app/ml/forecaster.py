@@ -21,12 +21,15 @@ class TimeSeriesForecaster:
         horizon: int = 6,
     ) -> dict[str, Any]:
         """Aggregate by period, evaluate on a chronological holdout, and forecast future periods."""
-        if date_col not in df.columns or value_col not in df.columns:
+        if df.empty or date_col not in df.columns or value_col not in df.columns:
             return {"status": "skipped", "reason": f"Missing required columns '{date_col}' or '{value_col}'."}
+        if date_col == value_col:
+            return {"status": "skipped", "reason": "date_col and value_col must be distinct columns."}
 
+        horizon = max(1, int(horizon))
         work = df[[date_col, value_col]].copy()
         work[date_col] = pd.to_datetime(work[date_col], errors="coerce", format="mixed")
-        work[value_col] = pd.to_numeric(work[value_col], errors="coerce")
+        work[value_col] = pd.to_numeric(work[value_col], errors="coerce").replace([np.inf, -np.inf], np.nan)
         work = work.dropna(subset=[date_col, value_col]).sort_values(date_col)
 
         if len(work) < 6:

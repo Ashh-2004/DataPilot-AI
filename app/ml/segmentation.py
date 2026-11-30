@@ -26,19 +26,42 @@ class CustomerSegmenter:
         if len(df) < 10:
             return {"status": "skipped", "reason": "Need at least 10 rows for clustering."}
 
-        if feature_cols:
-            cols = [c for c in feature_cols if c in df.columns]
+        if feature_cols is not None:
+            if not feature_cols:
+                return {"status": "skipped", "reason": "No feature columns were specified for segmentation."}
+            missing = [c for c in feature_cols if c not in df.columns]
+            if missing:
+                return {
+                    "status": "skipped",
+                    "reason": f"Requested feature column(s) not found: {', '.join(missing)}.",
+                }
+            non_numeric = [c for c in feature_cols if not pd.api.types.is_numeric_dtype(df[c])]
+            if non_numeric:
+                return {
+                    "status": "skipped",
+                    "reason": f"Requested feature column(s) are not numeric: {', '.join(non_numeric)}.",
+                }
+            constant = [
+                c for c in feature_cols
+                if df[c].replace([np.inf, -np.inf], np.nan).nunique(dropna=True) <= 1
+            ]
+            if constant:
+                return {
+                    "status": "skipped",
+                    "reason": f"Requested feature column(s) are constant or lack variation: {', '.join(constant)}.",
+                }
+            cols = list(dict.fromkeys(feature_cols))
         else:
             cols = [
                 c for c in df.select_dtypes(include=[np.number]).columns
                 if not str(c).lower().endswith("_id") and str(c).lower() != "id"
-                and df[c].nunique(dropna=True) > 1
+                and df[c].replace([np.inf, -np.inf], np.nan).nunique(dropna=True) > 1
             ]
 
         if len(cols) < 2:
             return {"status": "skipped", "reason": "Need at least 2 non-constant numeric features for segmentation."}
 
-        X_raw = df[cols].copy()
+        X_raw = df[cols].replace([np.inf, -np.inf], np.nan).copy()
         preprocessor = Pipeline([
             ("imputer", SimpleImputer(strategy="median")),
             ("scaler", StandardScaler()),

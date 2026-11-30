@@ -147,54 +147,67 @@ class DuckDBTool:
         """Return user tables excluding __raw and __vN snapshot tables, ordered with most recent first.
         Result is cached in-memory and refreshed only when force_refresh=True or after upload/reset.
         """
-        if self._user_tables_cache is not None and not force_refresh:
-            return self._user_tables_cache
+        with self._lock:
+            if self._user_tables_cache is not None and not force_refresh:
+                return list(self._user_tables_cache)
 
-        def _is_user_tbl(t: str) -> bool:
-            return not t.startswith("_") and not t.endswith("__raw") and "__v" not in t
+            def _is_user_tbl(t: str) -> bool:
+                return not t.startswith("_") and not t.endswith("__raw") and "__v" not in t
 
-        with self._connect() as conn:
-            try:
-                rows = conn.execute(
-                    "SELECT table_name FROM _cleaning_reports ORDER BY created_at DESC"
-                ).fetchall()
-                recent_tables = [r[0] for r in rows if _is_user_tbl(r[0])]
-                all_tables = [row[0] for row in conn.execute("SHOW TABLES").fetchall()]
-                user_tables = [t for t in all_tables if _is_user_tbl(t)]
-                ordered = [t for t in recent_tables if t in user_tables]
-                for t in user_tables:
-                    if t not in ordered:
-                        ordered.append(t)
-                self._user_tables_cache = ordered
-                return ordered
-            except Exception:
-                all_tables = [row[0] for row in conn.execute("SHOW TABLES").fetchall()]
-                result = [t for t in all_tables if _is_user_tbl(t)]
-                self._user_tables_cache = result
-                return result
+            with self._connect() as conn:
+                try:
+                    rows = conn.execute(
+                        "SELECT table_name FROM _cleaning_reports ORDER BY created_at DESC"
+                    ).fetchall()
+                    recent_tables = [r[0] for r in rows if _is_user_tbl(r[0])]
+                    all_tables = [row[0] for row in conn.execute("SHOW TABLES").fetchall()]
+                    user_tables = [t for t in all_tables if _is_user_tbl(t)]
+                    ordered = [t for t in recent_tables if t in user_tables]
+                    for t in user_tables:
+                        if t not in ordered:
+                            ordered.append(t)
+                    self._user_tables_cache = ordered
+                    return list(ordered)
+                except Exception:
+                    all_tables = [row[0] for row in conn.execute("SHOW TABLES").fetchall()]
+                    result = [t for t in all_tables if _is_user_tbl(t)]
+                    self._user_tables_cache = result
+                    return list(result)
 
     def reset_database(self) -> None:
         """Drop all user tables and clear metadata to reset DuckDB completely."""
-        with self._connect() as conn:
-            all_tables = [row[0] for row in conn.execute("SHOW TABLES").fetchall() if not row[0].startswith("_")]
-            for table in all_tables:
-                conn.execute(f'DROP TABLE IF EXISTS "{table}"')
-            try:
-                conn.execute("DELETE FROM _cleaning_reports")
-                conn.execute("DELETE FROM _column_mappings")
-                conn.execute("DELETE FROM _dataset_reports")
-                conn.execute("DELETE FROM _table_relationships")
-            except Exception:
-                pass
-        self.last_cleaning_report = {}
-        self.last_dataset_report = {}
-        self._invalidate_caches()
+        with self._lock:
+            with self._connect() as conn:
+                all_tables = [row[0] for row in conn.execute("SHOW TABLES").fetchall() if not row[0].startswith("_")]
+                for table in all_tables:
+                    conn.execute(f'DROP TABLE IF EXISTS "{table}"')
+                try:
+                    conn.execute("DELETE FROM _cleaning_reports")
+                    conn.execute("DELETE FROM _column_mappings")
+                    conn.execute("DELETE FROM _dataset_reports")
+                    conn.execute("DELETE FROM _table_relationships")
+                except Exception:
+                    LOGGER.warning("Failed to clear one or more metadata tables during reset", exc_info=True)
+            self.last_cleaning_report = {}
+            self.last_dataset_report = {}
+            self._invalidate_caches()
+            self._clear_pipeline_cache()
 
     def _invalidate_caches(self) -> None:
         """Clear all in-memory schema and profile caches after a table change."""
-        self._schema_profile_cache.clear()
-        self._column_map_cache = None
-        self._user_tables_cache = None
+        with self._lock:
+            self._schema_profile_cache.clear()
+            self._column_map_cache = None
+            self._user_tables_cache = None
+
+    def _clear_pipeline_cache(self) -> None:
+        """Clear AutoAnalysisPipeline MEMORY_CACHE entries on database reset."""
+        try:
+            from app.analysis.pipeline import MEMORY_CACHE, _CACHE_LOCK
+            with _CACHE_LOCK:
+                MEMORY_CACHE.clear()
+        except Exception:
+            pass
 
     # ------------------------------------------------------------------
     # Read-only query execution
@@ -254,39 +267,39 @@ class DuckDBTool:
             raise ValueError(f"Invalid table name: {table_name!r}")
 
         suffix = Path(file_path).suffix.lower()
-        supported = {".csv", ".json", ".xlsx", ".xls", ".parquet"}
+        supported = {".csv", ".json", ".xlsx", ".parquet"}
         if suffix not in supported:
             raise ValueError(f"Unsupported file type: {suffix}")
 
-        # --- Read the raw file ------------------------------------------------
+        # --- Read & clean before mutating DuckDB ------------------------------
         original_frame = self._read_file(file_path, suffix)
-
-        # --- Store the raw table first ----------------------------------------
-        raw_table = f"{table_name}__raw"
-        with self._connect() as conn:
-            conn.register("_raw_upload", original_frame)
-            conn.execute(f'CREATE OR REPLACE TABLE "{raw_table}" AS SELECT * FROM _raw_upload')
-
-        # --- Clean with safety rails ------------------------------------------
         result: CleaningResult = clean_dataset(original_frame, table_name)
-        self.last_cleaning_report = result.report
 
-        # --- Load cleaned data ------------------------------------------------
-        with self._connect() as conn:
-            conn.register("_cleaned_upload", result.cleaned_df)
-            conn.execute(f'CREATE OR REPLACE TABLE "{table_name}" AS SELECT * FROM _cleaned_upload')
+        raw_table = f"{table_name}__raw"
+        with self._lock:
+            with self._connect() as conn:
+                conn.begin()
+                try:
+                    conn.register("_raw_upload", original_frame)
+                    conn.execute(f'CREATE OR REPLACE TABLE "{raw_table}" AS SELECT * FROM _raw_upload')
+                    conn.register("_cleaned_upload", result.cleaned_df)
+                    conn.execute(f'CREATE OR REPLACE TABLE "{table_name}" AS SELECT * FROM _cleaned_upload')
+                    conn.commit()
+                except Exception:
+                    conn.rollback()
+                    raise
 
-        # --- Persist metadata & assemble dataset report -----------------------
-        self._save_metadata(table_name, result)
-        self.generate_and_save_dataset_report(table_name, result, model=model, base_url=base_url)
+            self.last_cleaning_report = result.report
+            self._save_metadata(table_name, result)
+            self.generate_and_save_dataset_report(table_name, result, model=model, base_url=base_url)
 
-        LOGGER.info(
-            "Loaded table %s: %d rows (%d raw), quality=%d/100",
-            table_name, len(result.cleaned_df), len(original_frame),
-            result.report.get("quality_score", 0),
-        )
-        self._invalidate_caches()
-        return len(result.cleaned_df)
+            LOGGER.info(
+                "Loaded table %s: %d rows (%d raw), quality=%d/100",
+                table_name, len(result.cleaned_df), len(original_frame),
+                result.report.get("quality_score", 0),
+            )
+            self._invalidate_caches()
+            return len(result.cleaned_df)
 
     def generate_and_save_dataset_report(
         self,
@@ -343,23 +356,24 @@ class DuckDBTool:
 
     def save_dataset_report(self, table_name: str, report: dict[str, Any]) -> int:
         """Persist a dataset report dictionary to _dataset_reports table."""
-        self._ensure_metadata_tables()
-        with self._connect() as conn:
-            row = conn.execute(
-                "SELECT COALESCE(MAX(version), 0) FROM _dataset_reports WHERE table_name = ?",
-                [table_name],
-            ).fetchone()
-            version = (row[0] if row else 0) + 1
-            report["version"] = version
-            report["table_name"] = table_name
+        with self._lock:
+            self._ensure_metadata_tables()
+            with self._connect() as conn:
+                row = conn.execute(
+                    "SELECT COALESCE(MAX(version), 0) FROM _dataset_reports WHERE table_name = ?",
+                    [table_name],
+                ).fetchone()
+                version = (row[0] if row else 0) + 1
+                report["version"] = version
+                report["table_name"] = table_name
 
-            conn.execute(
-                """INSERT INTO _dataset_reports (table_name, version, report, created_at)
-                   VALUES (?, ?, ?::JSON, current_timestamp)""",
-                [table_name, version, json.dumps(report, default=str)],
-            )
-        self.last_dataset_report = report
-        return version
+                conn.execute(
+                    """INSERT INTO _dataset_reports (table_name, version, report, created_at)
+                       VALUES (?, ?, ?::JSON, current_timestamp)""",
+                    [table_name, version, json.dumps(report, default=str)],
+                )
+            self.last_dataset_report = report
+            return version
 
     def get_dataset_report(self, table_name: str, version: int | None = None) -> dict[str, Any] | None:
         """Retrieve dataset report for a table, optionally for a specific version."""
@@ -594,19 +608,20 @@ class DuckDBTool:
 
     def get_table_columns_map(self, force_refresh: bool = False) -> dict[str, list[str]]:
         """Return map of {table_name: [column_names]} for all user tables. Cached in-memory."""
-        if self._column_map_cache is not None and not force_refresh:
-            return self._column_map_cache
+        with self._lock:
+            if self._column_map_cache is not None and not force_refresh:
+                return dict(self._column_map_cache)
 
-        table_cols: dict[str, list[str]] = {}
-        with self._connect() as conn:
-            for tbl in self.list_user_tables():
-                try:
-                    cols = conn.execute(f'DESCRIBE "{tbl}"').fetchall()
-                    table_cols[tbl] = [r[0] for r in cols]
-                except Exception:
-                    pass
-        self._column_map_cache = table_cols
-        return table_cols
+            table_cols: dict[str, list[str]] = {}
+            with self._connect() as conn:
+                for tbl in self.list_user_tables(force_refresh=force_refresh):
+                    try:
+                        cols = conn.execute(f'DESCRIBE "{tbl}"').fetchall()
+                        table_cols[tbl] = [r[0] for r in cols]
+                    except Exception:
+                        pass
+            self._column_map_cache = table_cols
+            return dict(table_cols)
 
     def get_table_row_counts(self, tables: list[str] | None = None) -> dict[str, int]:
         """Return row counts for specified user tables."""

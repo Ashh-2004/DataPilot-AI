@@ -24,7 +24,7 @@ import pyarrow.parquet as pq
 
 LOGGER = logging.getLogger(__name__)
 
-SUPPORTED_EXTENSIONS = {".csv", ".json", ".xlsx", ".xls", ".parquet"}
+SUPPORTED_EXTENSIONS = {".csv", ".json", ".xlsx", ".parquet"}
 
 DEFAULT_MAX_UPLOAD_BYTES = 100 * 1024 * 1024  # 100 MB
 DEFAULT_MAX_ROWS = 1_000_000
@@ -174,8 +174,21 @@ def load_tabular_file(
         if suffix == ".csv":
             encoding = detect_csv_encoding(path)
             delimiter = detect_csv_delimiter(path, encoding)
-            df = pd.read_csv(path, encoding=encoding, sep=delimiter)
-        elif suffix in {".xlsx", ".xls"}:
+            try:
+                df = pd.read_csv(path, encoding=encoding, sep=delimiter)
+            except UnicodeDecodeError:
+                for fallback_enc in ("cp1252", "latin-1"):
+                    if fallback_enc == encoding:
+                        continue
+                    try:
+                        df = pd.read_csv(path, encoding=fallback_enc, sep=delimiter)
+                        encoding = fallback_enc
+                        break
+                    except UnicodeDecodeError:
+                        continue
+                else:
+                    raise
+        elif suffix == ".xlsx":
             available_sheets = list_excel_sheets(path)
             if not available_sheets:
                 raise IngestionError("Excel workbook contains no sheets.", status_code=422)

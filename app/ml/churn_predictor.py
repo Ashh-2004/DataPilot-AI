@@ -45,7 +45,7 @@ class ChurnPredictor:
         if pd.api.types.is_numeric_dtype(series):
             uniq = set(series.dropna().unique())
             if uniq.issubset({0, 1, 0.0, 1.0}) and len(uniq) == 2:
-                return series.astype(int)
+                return series.astype(float)
             return None
         mapped = series.astype(str).str.strip().str.lower().map(
             lambda v: 1 if v in _POSITIVE_TOKENS else (0 if v in _NEGATIVE_TOKENS else np.nan)
@@ -91,9 +91,14 @@ class ChurnPredictor:
         if not feature_cols:
             return {"status": "skipped", "reason": "No non-leakage predictive features remain."}
 
-        X = df_valid[feature_cols]
-        num_cols = list(X.select_dtypes(include=[np.number]).columns)
-        cat_cols = [c for c in feature_cols if c not in num_cols and X[c].nunique(dropna=True) <= 25]
+        X = df_valid[feature_cols].copy()
+        num_cols = [
+            c for c in X.select_dtypes(include=[np.number]).columns
+            if X[c].replace([np.inf, -np.inf], np.nan).notna().any()
+        ]
+        for c in num_cols:
+            X[c] = X[c].replace([np.inf, -np.inf], np.nan)
+        cat_cols = [c for c in feature_cols if c not in X.select_dtypes(include=[np.number]).columns and X[c].nunique(dropna=True) <= 25]
         used_cols = num_cols + cat_cols
         if not used_cols:
             return {"status": "skipped", "reason": "No suitable numeric or low-cardinality categorical features."}

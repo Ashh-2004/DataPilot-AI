@@ -1,8 +1,10 @@
 """Auto-analysis pipeline orchestrating data cleaning, profiling, classification, dynamic planning, execution, report assembly, DuckDB loading, and Redis caching."""
 
+from contextlib import nullcontext
 import json
 import logging
 import os
+import threading
 import time
 from typing import Any
 
@@ -23,6 +25,7 @@ logger = logging.getLogger("datapilot.pipeline")
 
 # In-memory cache fallback for Redis-less environments
 MEMORY_CACHE: dict[str, Any] = {}
+_CACHE_LOCK = threading.Lock()
 _REDIS_AVAILABLE: bool | None = None
 _REDIS_LAST_CHECK = 0.0
 _REDIS_RECHECK_INTERVAL = 60.0
@@ -47,11 +50,13 @@ class AutoAnalysisPipeline:
         redis_host: str | None = None,
         redis_port: int | None = None,
         neo4j_tool: Any = None,
+        duckdb_tool: Any = None,
     ) -> None:
         self.duckdb_path = duckdb_path or os.getenv("DUCKDB_PATH", "./data/datapilot.duckdb")
         self.redis_host = redis_host or os.getenv("REDIS_HOST", "localhost")
         self.redis_port = redis_port or int(os.getenv("REDIS_PORT", 6379))
         self.neo4j_tool = neo4j_tool
+        self.duckdb_tool = duckdb_tool
 
     def _get_redis_client(self):
         """Return a healthy Redis client, probing an unavailable server at most once per minute."""
@@ -132,13 +137,14 @@ class AutoAnalysisPipeline:
         sample_dict = _timed_call("sample_serialization", lambda: frame_to_serializable_records(df_clean.head(5)))
         sample_json = json.dumps(sample_dict)
 
-        # Update in-memory fallback
-        MEMORY_CACHE[f"dataset_profile:{table_name}"] = profile
-        MEMORY_CACHE[f"dataset_classification:{table_name}"] = classification
-        MEMORY_CACHE[f"data_sample:{table_name}"] = sample_dict
-        MEMORY_CACHE["dataset_profile"] = profile
-        MEMORY_CACHE["dataset_classification"] = classification
-        MEMORY_CACHE["data_sample"] = sample_dict
+        # Update in-memory fallback (table-scoped + latest) under lock
+        with _CACHE_LOCK:
+            MEMORY_CACHE[f"dataset_profile:{table_name}"] = profile
+            MEMORY_CACHE[f"dataset_classification:{table_name}"] = classification
+            MEMORY_CACHE[f"data_sample:{table_name}"] = sample_dict
+            MEMORY_CACHE["dataset_profile"] = profile
+            MEMORY_CACHE["dataset_classification"] = classification
+            MEMORY_CACHE["data_sample"] = sample_dict
 
         r = self._get_redis_client()
         if r is not None:
@@ -213,8 +219,9 @@ class AutoAnalysisPipeline:
 
         report.knowledge_graph = kg_result
 
-        MEMORY_CACHE[f"knowledge_graph:{table_name}"] = kg_result
-        MEMORY_CACHE["knowledge_graph"] = kg_result
+        with _CACHE_LOCK:
+            MEMORY_CACHE[f"knowledge_graph:{table_name}"] = kg_result
+            MEMORY_CACHE["knowledge_graph"] = kg_result
         if r is not None:
             try:
                 r.set(f"knowledge_graph:{table_name}", json.dumps(kg_result))
@@ -222,8 +229,8 @@ class AutoAnalysisPipeline:
             except Exception:
                 pass
 
-        logger.debug("Step 9: Caching Report to Redis key 'latest_report'...")
-        self._cache_report(report)
+        logger.debug("Step 9: Caching Report to Redis key 'latest_report:%s'...", table_name)
+        self._cache_report(report, table_name=table_name)
 
         logger.info("AutoAnalysisPipeline completed successfully. Report title: '%s'", report.title)
         return report
@@ -240,45 +247,61 @@ class AutoAnalysisPipeline:
         if db_dir:
             os.makedirs(db_dir, exist_ok=True)
         raw_table = f"{table_name}__raw"
-        with duckdb.connect(self.duckdb_path) as conn:
-            conn.register("df_raw_temp", df_raw)
-            conn.execute(f'CREATE OR REPLACE TABLE "{raw_table}" AS SELECT * FROM df_raw_temp')
-            conn.register("df_temp", df_clean)
-            conn.execute(f'CREATE OR REPLACE TABLE "{table_name}" AS SELECT * FROM df_temp')
-            if cleaning_result is not None:
-                conn.execute("""
-                    CREATE TABLE IF NOT EXISTS _cleaning_reports (
-                        table_name VARCHAR PRIMARY KEY,
-                        report JSON,
-                        created_at TIMESTAMP DEFAULT current_timestamp
-                    )
-                """)
-                conn.execute("""
-                    CREATE TABLE IF NOT EXISTS _column_mappings (
-                        table_name VARCHAR PRIMARY KEY,
-                        mapping JSON,
-                        created_at TIMESTAMP DEFAULT current_timestamp
-                    )
-                """)
-                conn.execute(
-                    """INSERT OR REPLACE INTO _cleaning_reports (table_name, report, created_at)
-                       VALUES (?, ?::JSON, current_timestamp)""",
-                    [table_name, json.dumps(cleaning_result.report, default=str)],
-                )
-                conn.execute(
-                    """INSERT OR REPLACE INTO _column_mappings (table_name, mapping, created_at)
-                       VALUES (?, ?::JSON, current_timestamp)""",
-                    [table_name, json.dumps(cleaning_result.column_mapping, default=str)],
-                )
+        lock_ctx = self.duckdb_tool._lock if (self.duckdb_tool is not None and hasattr(self.duckdb_tool, "_lock")) else nullcontext()
+        with lock_ctx:
+            with duckdb.connect(self.duckdb_path) as conn:
+                conn.begin()
+                try:
+                    conn.register("df_raw_temp", df_raw)
+                    conn.execute(f'CREATE OR REPLACE TABLE "{raw_table}" AS SELECT * FROM df_raw_temp')
+                    conn.register("df_temp", df_clean)
+                    conn.execute(f'CREATE OR REPLACE TABLE "{table_name}" AS SELECT * FROM df_temp')
+                    if cleaning_result is not None:
+                        conn.execute("""
+                            CREATE TABLE IF NOT EXISTS _cleaning_reports (
+                                table_name VARCHAR PRIMARY KEY,
+                                report JSON,
+                                created_at TIMESTAMP DEFAULT current_timestamp
+                            )
+                        """)
+                        conn.execute("""
+                            CREATE TABLE IF NOT EXISTS _column_mappings (
+                                table_name VARCHAR PRIMARY KEY,
+                                mapping JSON,
+                                created_at TIMESTAMP DEFAULT current_timestamp
+                            )
+                        """)
+                        conn.execute(
+                            """INSERT OR REPLACE INTO _cleaning_reports (table_name, report, created_at)
+                               VALUES (?, ?::JSON, current_timestamp)""",
+                            [table_name, json.dumps(cleaning_result.report, default=str)],
+                        )
+                        conn.execute(
+                            """INSERT OR REPLACE INTO _column_mappings (table_name, mapping, created_at)
+                               VALUES (?, ?::JSON, current_timestamp)""",
+                            [table_name, json.dumps(cleaning_result.column_mapping, default=str)],
+                        )
+                    conn.commit()
+                except Exception:
+                    conn.rollback()
+                    raise
+            if self.duckdb_tool is not None and hasattr(self.duckdb_tool, "_invalidate_caches"):
+                self.duckdb_tool._invalidate_caches()
 
-    def _cache_report(self, report: Report) -> None:
+    def _cache_report(self, report: Report, table_name: str | None = None) -> None:
         """Store Report dictionary in Redis with fallback to in-memory dictionary."""
         report_dict = report.to_dict()
-        MEMORY_CACHE["latest_report"] = report_dict
+        with _CACHE_LOCK:
+            if table_name:
+                MEMORY_CACHE[f"latest_report:{table_name}"] = report_dict
+            MEMORY_CACHE["latest_report"] = report_dict
         r = self._get_redis_client()
         if r is not None:
             try:
-                r.set("latest_report", json.dumps(report_dict))
-                logger.info("Successfully cached report in Redis key 'latest_report'")
+                serialized = json.dumps(report_dict)
+                if table_name:
+                    r.set(f"latest_report:{table_name}", serialized)
+                r.set("latest_report", serialized)
+                logger.info("Successfully cached report in Redis")
             except Exception as exc:
                 logger.info("Redis cache write failed; stored in-memory cache: %s", exc)

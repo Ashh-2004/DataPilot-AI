@@ -723,7 +723,11 @@ def _process_disk_upload(
         )
 
         cleaning_res = precomputed_cleaning or clean_dataset(df_raw, table_name)
-        pipeline = AutoAnalysisPipeline(duckdb_path=duckdb_tool.database_path, neo4j_tool=neo4j_tool)
+        pipeline = AutoAnalysisPipeline(
+            duckdb_path=duckdb_tool.database_path,
+            neo4j_tool=neo4j_tool,
+            duckdb_tool=duckdb_tool,
+        )
         report = pipeline.run(
             df_raw,
             table_name=table_name,
@@ -1622,9 +1626,10 @@ def append_dataset_records(name: str, request: AppendRecordsRequest) -> JSONResp
 
     new_df = new_df[table_cols]
     try:
-        with tool._connect() as conn:
-            conn.register("_append_df", new_df)
-            conn.execute(f'INSERT INTO "{name}" SELECT * FROM _append_df')
+        with tool._lock:
+            with tool._connect() as conn:
+                conn.register("_append_df", new_df)
+                conn.execute(f'INSERT INTO "{name}" SELECT * FROM _append_df')
     except Exception as exc:
         LOGGER.warning("Failed to append records to '%s': %s", name, exc)
         raise HTTPException(status_code=422, detail=f"Failed to append records to '{name}': {redact_sensitive_error(str(exc))}") from exc

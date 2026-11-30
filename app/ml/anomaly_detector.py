@@ -28,8 +28,8 @@ class AnomalyDetector:
     def __init__(self) -> None:
         """Configure the detector from environment variables."""
         load_dotenv()
-        self.contamination = float(os.getenv("ANOMALY_CONTAMINATION", "0.05"))
-        self.min_rows = int(os.getenv("ANOMALY_MIN_ROWS", "10"))
+        self.contamination = min(max(float(os.getenv("ANOMALY_CONTAMINATION", "0.05")), 1e-4), 0.5)
+        self.min_rows = max(1, int(os.getenv("ANOMALY_MIN_ROWS", "10")))
 
     def detect(self, df: pd.DataFrame) -> dict[str, Any]:
         """Return flagged rows, anomaly columns, scores, and detection status."""
@@ -158,8 +158,11 @@ class AnomalyDetector:
             "anomaly_rows": [],
             "anomaly_count": 0,
             "anomaly_columns": [],
+            "affected_metric": None,
             "has_anomaly": False,
             "anomaly_scores": [],
+            "method": "skipped",
+            "severity": "none",
         }
 
     @staticmethod
@@ -167,8 +170,14 @@ class AnomalyDetector:
         """Convert Pandas and NumPy scalar values into JSON-safe values."""
         safe_row: dict[str, Any] = {}
         for key, value in row.items():
-            if pd.isna(value):
+            try:
+                is_na = not isinstance(value, (list, tuple, dict, np.ndarray)) and bool(pd.isna(value))
+            except Exception:
+                is_na = False
+            if is_na:
                 safe_row[key] = None
+            elif hasattr(value, "isoformat") and callable(getattr(value, "isoformat")):
+                safe_row[key] = value.isoformat()
             elif isinstance(value, np.generic):
                 safe_row[key] = value.item()
             else:

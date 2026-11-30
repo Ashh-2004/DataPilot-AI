@@ -24,7 +24,7 @@ class RootCauseAnalyzer:
             return {"status": "skipped", "reason": f"Metric column '{metric_col}' not available."}
 
         work = df.copy()
-        work[metric_col] = pd.to_numeric(work[metric_col], errors="coerce")
+        work[metric_col] = pd.to_numeric(work[metric_col], errors="coerce").replace([np.inf, -np.inf], np.nan)
         work = work.dropna(subset=[metric_col])
         if len(work) < 4:
             return {"status": "skipped", "reason": "Insufficient numeric rows for root cause decomposition."}

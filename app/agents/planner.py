@@ -72,7 +72,12 @@ class PlannerAgent:
             ) or question
 
         # Load dataset_profile, dataset_classification, and data_sample from Redis / memory
-        profile, classification, sample = self._load_cached_metadata()
+        user_tables_hint = self.duckdb_tool.list_user_tables()
+        scoped_table = self._resolve_scoped_table(rewritten_question, user_tables_hint)
+        profile, classification, sample = self._load_cached_metadata(
+            table_name=scoped_table,
+            allow_global_fallback=len(user_tables_hint) <= 1,
+        )
 
         # Overview shortcut
         if self._is_overview_question(rewritten_question):
@@ -862,20 +867,47 @@ When answering questions:
             return None
 
     @staticmethod
-    def _load_cached_metadata() -> tuple[dict[str, Any] | None, dict[str, Any] | None, list[dict[str, Any]] | None]:
+    def _resolve_scoped_table(question: str, user_tables: list[str]) -> str | None:
+        """Identify a single unambiguous target table for cache lookup, or None."""
+        if not user_tables:
+            return None
+        if len(user_tables) == 1:
+            return user_tables[0]
+        q_lower = question.lower()
+        matched: list[str] = []
+        for t in user_tables:
+            tl = t.lower()
+            singular = tl[:-1] if len(tl) > 3 and tl.endswith("s") else tl
+            if re.search(rf"\b{re.escape(tl)}\b", q_lower) or (
+                singular != tl and re.search(rf"\b{re.escape(singular)}\b", q_lower)
+            ):
+                matched.append(t)
+        return matched[0] if len(matched) == 1 else None
+
+    @staticmethod
+    def _load_cached_metadata(
+        table_name: str | None = None,
+        allow_global_fallback: bool = True,
+    ) -> tuple[dict[str, Any] | None, dict[str, Any] | None, list[dict[str, Any]] | None]:
         """Load dataset profile, classification, and sample from Redis or in-memory cache.
 
-        Uses a module-level Redis availability flag so a down Redis server causes at most
-        one 1-second probe per 60 seconds instead of a 2-second timeout on every query.
+        When `table_name` is None and `allow_global_fallback` is False (multi-table ambiguity),
+        skips cached metadata rather than returning another table's global cache entry.
         """
+        if table_name is None and not allow_global_fallback:
+            return None, None, None
+
         profile, classification, sample = None, None, None
+        p_key = f"dataset_profile:{table_name}" if table_name else "dataset_profile"
+        c_key = f"dataset_classification:{table_name}" if table_name else "dataset_classification"
+        s_key = f"data_sample:{table_name}" if table_name else "data_sample"
 
         r = PlannerAgent._get_redis_client()
         if r is not None:
             try:
-                p_str = r.get("dataset_profile")
-                c_str = r.get("dataset_classification")
-                s_str = r.get("data_sample")
+                p_str = r.get(p_key) or (r.get("dataset_profile") if allow_global_fallback and table_name else None)
+                c_str = r.get(c_key) or (r.get("dataset_classification") if allow_global_fallback and table_name else None)
+                s_str = r.get(s_key) or (r.get("data_sample") if allow_global_fallback and table_name else None)
                 if p_str:
                     profile = json.loads(p_str)
                 if c_str:
@@ -886,10 +918,23 @@ When answering questions:
                 LOGGER.info("Redis lookup in Planner failed: %s", exc)
 
         if not profile or not classification:
-            from app.analysis.pipeline import MEMORY_CACHE
-            profile = profile or MEMORY_CACHE.get("dataset_profile")
-            classification = classification or MEMORY_CACHE.get("dataset_classification")
-            sample = sample or MEMORY_CACHE.get("data_sample")
+            from app.analysis.pipeline import MEMORY_CACHE, _CACHE_LOCK
+            with _CACHE_LOCK:
+                profile = (
+                    profile
+                    or MEMORY_CACHE.get(p_key)
+                    or (MEMORY_CACHE.get("dataset_profile") if allow_global_fallback and table_name else None)
+                )
+                classification = (
+                    classification
+                    or MEMORY_CACHE.get(c_key)
+                    or (MEMORY_CACHE.get("dataset_classification") if allow_global_fallback and table_name else None)
+                )
+                sample = (
+                    sample
+                    or MEMORY_CACHE.get(s_key)
+                    or (MEMORY_CACHE.get("data_sample") if allow_global_fallback and table_name else None)
+                )
 
         return profile, classification, sample
 
