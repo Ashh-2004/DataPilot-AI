@@ -320,15 +320,15 @@ with st.sidebar:
 
     uploaded = st.file_uploader(
         "Upload CSV, JSON, Excel, or Parquet (Select one or several)",
-        type=["csv", "xlsx", "xls", "json", "parquet"],
+        type=["csv", "xlsx", "json", "parquet"],
         accept_multiple_files=True,
     )
 
     # Backend API connectivity check
     backend_online = False
     try:
-        health_check = api_request("GET", "/metrics", timeout=1.5)
-        backend_online = health_check.status_code == 200
+        health_check = api_request("GET", "/health", timeout=1.5)
+        backend_online = health_check.status_code == 200 and health_check.json().get("status") == "healthy"
     except Exception:
         backend_online = False
 
@@ -337,15 +337,25 @@ with st.sidebar:
     else:
         st.warning(f"⚠️ Backend API is offline at `{API_URL}`. Start it by running `python main.py` in another terminal.")
 
+    custom_sheet_name = ""
+    custom_table_name = ""
+    if uploaded and len(uploaded) == 1:
+        with st.expander("⚙️ Upload Options (Optional)", expanded=False):
+            if uploaded[0].name.lower().endswith(".xlsx"):
+                custom_sheet_name = st.text_input("Excel Sheet Name (optional)", value="", key="upload_sheet_name").strip()
+            custom_table_name = st.text_input("Target Table Name (optional)", value="", key="upload_table_name").strip()
+
     preview_before_load = st.checkbox("Preview & approve cleaning before loading", value=False)
 
     if uploaded and preview_before_load and len(uploaded) == 1 and st.button("🔍 Preview Cleaning", use_container_width=True):
         with st.spinner("Validating file and previewing cleaning changes..."):
             try:
+                preview_data = {"sheet_name": custom_sheet_name} if custom_sheet_name else None
                 prev_res = api_request(
                     "POST",
                     "/upload/preview",
                     files={"file": (uploaded[0].name, uploaded[0].getvalue())},
+                    data=preview_data,
                     timeout=30,
                 )
                 prev_res.raise_for_status()
@@ -370,10 +380,16 @@ with st.sidebar:
             with st.expander("Cleaning Audit Trail", expanded=False):
                 for entry in cleaning_prev["audit_trail"]:
                     st.markdown(f"- **{entry.get('step')}**: {entry.get('action')} ({entry.get('detail', '')})")
-        sample_preview_rows = prev.get("preview_rows") or prev.get("sample_rows") or cleaning_prev.get("sample_rows")
-        if sample_preview_rows:
-            with st.expander("👀 Data Preview (Sample Rows)", expanded=False):
-                render_safe_table(pd.DataFrame(sample_preview_rows))
+        raw_sample = prev.get("raw_sample") or []
+        clean_sample = prev.get("clean_sample") or []
+        if raw_sample or clean_sample:
+            with st.expander("👀 Data Preview (Raw vs Clean Sample)", expanded=False):
+                if raw_sample:
+                    st.caption("Raw Sample (first 5 rows)")
+                    render_safe_table(pd.DataFrame(raw_sample))
+                if clean_sample:
+                    st.caption("Clean Sample (first 5 rows)")
+                    render_safe_table(pd.DataFrame(clean_sample))
         ap_c1, ap_c2 = st.columns(2)
         with ap_c1:
             if st.button("✅ Approve & Load", use_container_width=True):
@@ -415,10 +431,17 @@ with st.sidebar:
                 else:
                     files_payload = [("files", (f.name, f.getvalue())) for f in uploaded]
 
+                upload_form_data: dict[str, str] = {}
+                if custom_sheet_name:
+                    upload_form_data["sheet_name"] = custom_sheet_name
+                if custom_table_name:
+                    upload_form_data["table_name"] = custom_table_name
+
                 response = api_request(
                     "POST",
                     "/upload",
                     files=files_payload,
+                    data=upload_form_data or None,
                     timeout=30,
                 )
                 response.raise_for_status()
@@ -928,12 +951,15 @@ with tab_ml:
                 c2.metric("Anomaly Count", f"{anom_res.get('anomaly_count', 0):,}")
                 c3.metric("Affected Metric", str(anom_res.get("affected_metric") or "-"))
                 c4.metric("Method", str(anom_res.get("method") or "-"))
+                if anom_res.get("anomaly_columns"):
+                    st.caption("Influential Columns: " + ", ".join(f"`{c}`" for c in anom_res["anomaly_columns"]))
                 if anom_res.get("explanations"):
                     st.subheader("SHAP / Feature Explanations")
                     render_safe_table(pd.DataFrame(anom_res["explanations"]))
-                if anom_res.get("anomalies"):
+                anom_rows = anom_res.get("anomaly_rows") or []
+                if anom_rows:
                     st.subheader("Flagged Anomalous Records")
-                    anom_df = pd.DataFrame(anom_res["anomalies"])
+                    anom_df = pd.DataFrame(anom_rows)
                     render_safe_table(anom_df)
                     affected = anom_res.get("affected_metric")
                     if affected and affected in anom_df.columns:
@@ -987,9 +1013,11 @@ with tab_ml:
                     if not fc_df.empty:
                         render_safe_table(fc_df)
                         x_fc = "period" if "period" in fc_df.columns else fc_df.columns[0]
-                        y_fc = "predicted" if "predicted" in fc_df.columns else fc_df.columns[-1]
+                        y_series = [c for c in ("forecast", "lower_95", "upper_95") if c in fc_df.columns]
+                        if not y_series:
+                            y_series = [fc_df.columns[1] if len(fc_df.columns) > 1 else fc_df.columns[0]]
                         st.plotly_chart(
-                            px.line(fc_df, x=x_fc, y=y_fc, title=f"Forecast: {fc_val_col}"),
+                            px.line(fc_df, x=x_fc, y=y_series, title=f"Forecast & 95% Bounds: {fc_val_col}"),
                             use_container_width=True,
                             key=f"ml_fc_chart_{ml_table}",
                         )
@@ -1014,9 +1042,9 @@ with tab_ml:
                     prof_df = pd.DataFrame(seg_res.get("cluster_profiles", []))
                     if not prof_df.empty:
                         render_safe_table(prof_df)
-                        if "cluster" in prof_df.columns and "size" in prof_df.columns:
+                        if "segment_id" in prof_df.columns and "size" in prof_df.columns:
                             st.plotly_chart(
-                                px.bar(prof_df, x="cluster", y="size", title="Cluster Sizes"),
+                                px.bar(prof_df, x="segment_id", y="size", title="Segment Sizes"),
                                 use_container_width=True,
                                 key=f"ml_seg_chart_{ml_table}",
                             )
@@ -1043,16 +1071,25 @@ with tab_ml:
                 if churn_res.get("status") != "completed":
                     st.warning(f"Churn prediction {churn_res.get('status', 'skipped')}: {churn_res.get('reason', 'No binary churn target found.')}")
                 else:
-                    ch1, ch2 = st.columns(2)
-                    ch1.metric("ROC AUC", f"{churn_res.get('roc_auc', 0):.3f}")
-                    ch2.metric("Accuracy", f"{churn_res.get('accuracy', 0):.3f}")
-                    fi = churn_res.get("feature_importances", [])
-                    if fi:
-                        fi_df = pd.DataFrame(fi)
-                        render_safe_table(fi_df)
-                        if "feature" in fi_df.columns and "importance" in fi_df.columns:
+                    perf = churn_res.get("model_performance", {})
+                    roc_val = perf.get("roc_auc")
+                    ch1, ch2, ch3 = st.columns(3)
+                    ch1.metric("ROC AUC", f"{roc_val:.3f}" if isinstance(roc_val, (int, float)) else "-")
+                    ch2.metric("Accuracy", f"{perf.get('accuracy', 0):.3f}")
+                    ch3.metric("F1 Score", f"{perf.get('f1', 0):.3f}")
+                    factors = churn_res.get("top_risk_factors", [])
+                    if factors:
+                        factors_df = pd.DataFrame(factors)
+                        render_safe_table(factors_df)
+                        if "feature" in factors_df.columns and "coefficient" in factors_df.columns:
                             st.plotly_chart(
-                                px.bar(fi_df, x="feature", y="importance", title="Churn Feature Importances"),
+                                px.bar(
+                                    factors_df,
+                                    x="feature",
+                                    y="coefficient",
+                                    color="direction" if "direction" in factors_df.columns else None,
+                                    title="Churn Top Risk Factors",
+                                ),
                                 use_container_width=True,
                                 key=f"ml_churn_chart_{ml_table}",
                             )
@@ -1076,17 +1113,31 @@ with tab_ml:
 
             rca_res = st.session_state.get(f"ml_res_rca_{ml_table}")
             if rca_res:
-                st.write(rca_res.get("summary", ""))
-                drivers = rca_res.get("top_drivers", [])
-                if drivers:
-                    drv_df = pd.DataFrame(drivers)
-                    render_safe_table(drv_df)
-                    if "dimension" in drv_df.columns and "impact" in drv_df.columns:
-                        st.plotly_chart(
-                            px.bar(drv_df, x="dimension", y="impact", title=f"Root Cause Drivers for {rca_val_col}"),
-                            use_container_width=True,
-                            key=f"ml_rca_chart_{ml_table}",
-                        )
+                if rca_res.get("status") != "completed":
+                    st.warning(f"Root cause analysis {rca_res.get('status', 'skipped')}: {rca_res.get('reason', 'Insufficient data.')}")
+                else:
+                    st.write(rca_res.get("explanation", ""))
+                    contributors = rca_res.get("top_contributors", [])
+                    if contributors:
+                        st.subheader("Top Dimensional Contributors")
+                        drv_df = pd.DataFrame(contributors)
+                        render_safe_table(drv_df)
+                        if "category" in drv_df.columns and "contribution_pct" in drv_df.columns:
+                            st.plotly_chart(
+                                px.bar(
+                                    drv_df,
+                                    x="category",
+                                    y="contribution_pct",
+                                    color="dimension" if "dimension" in drv_df.columns else None,
+                                    title=f"Contribution % for {rca_val_col}",
+                                ),
+                                use_container_width=True,
+                                key=f"ml_rca_chart_{ml_table}",
+                            )
+                    related = rca_res.get("related_metrics", [])
+                    if related:
+                        st.subheader("Co-Moving Numeric Metrics")
+                        render_safe_table(pd.DataFrame(related))
 
 
 # =============================================================================
