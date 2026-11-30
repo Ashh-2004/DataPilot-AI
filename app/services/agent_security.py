@@ -13,6 +13,8 @@ MAX_UNTRUSTED_DATA_CHARS = 2500
 
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _SENSITIVE_URL_KEY_RE = re.compile(r"([?&](?:key|api_key|token|secret|password)=)[^&\s]+", re.IGNORECASE)
+_URI_CREDS_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://[^:/\s]+:)[^@\s]+(@)")
+_BEARER_RE = re.compile(r"(Bearer\s+)[A-Za-z0-9._\-]+", re.IGNORECASE)
 _FILE_PATH_RE = re.compile(r"(?:[A-Za-z]:\\[^\s'\";]+|/(?:app|tmp|var|etc|home|Users)/[^\s'\";]+)")
 
 
@@ -64,10 +66,15 @@ def truncate_model_output(text: str, max_chars: int = MAX_MODEL_RESPONSE_CHARS) 
     return s
 
 
-def redact_sensitive_error(err: str) -> str:
-    """Redact API keys, secrets, and local filesystem paths from error strings."""
+def redact_sensitive_error(err: str, max_chars: int = 500) -> str:
+    """Redact API keys, URI credentials, bearer tokens, and local filesystem paths from error strings."""
     if not err:
         return ""
     cleaned = _SENSITIVE_URL_KEY_RE.sub(r"\1[REDACTED]", str(err))
+    cleaned = _URI_CREDS_RE.sub(r"\1[REDACTED]\2", cleaned)
+    cleaned = _BEARER_RE.sub(r"\1[REDACTED]", cleaned)
     cleaned = _FILE_PATH_RE.sub("[PATH]", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    if len(cleaned) > max_chars:
+        cleaned = cleaned[:max_chars] + "..."
     return cleaned

@@ -39,12 +39,14 @@ class ExecutorAgent:
         self.neo4j_tool = neo4j_tool
         self.model = model
         self.base_url = base_url
+        timeout_s = float(os.getenv("OLLAMA_TIMEOUT_SECONDS", "30"))
         self.llm = ChatOllama(
             model=model,
             base_url=base_url,
             temperature=0,
             num_ctx=3072,
             num_predict=500,
+            client_kwargs={"timeout": timeout_s},
         )
         self.few_shot_examples = self._load_few_shot_examples()
         self.gemini_api_key = os.getenv("GEMINI_API_KEY", "") or os.getenv("GOOGLE_API_KEY", "")

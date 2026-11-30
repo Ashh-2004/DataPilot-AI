@@ -38,6 +38,7 @@ from app.agents.planner import PlannerAgent
 from app.agents.state import PipelineState
 from app.mcp.duckdb_tool import DuckDBTool
 from app.mcp.neo4j_tool import Neo4jTool
+from app.services.agent_security import redact_sensitive_error
 from app.services.automation import AutomationService
 from app.services.events import ActivityEvent, DatasetChangeMonitor, LocalEventBus
 
@@ -479,7 +480,7 @@ def query_drilldown(request: DrilldownRequest) -> JSONResponse:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except Exception as exc:
         LOGGER.exception("Drilldown query failed for table '%s': %s", request.table_name, exc)
-        raise HTTPException(status_code=500, detail=f"Drilldown query failed: {exc}") from exc
+        raise HTTPException(status_code=500, detail=f"Drilldown query failed: {redact_sensitive_error(str(exc))}") from exc
 
     res_cols = list(results[0].keys()) if results else []
     res_df = pd.DataFrame(results) if results else pd.DataFrame()
@@ -525,7 +526,8 @@ def execute_sql_endpoint(request: SQLQueryRequest) -> JSONResponse:
     except SQLValidationError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except Exception as exc:
-        raise HTTPException(status_code=422, detail=f"SQL execution failed: {exc}") from exc
+        LOGGER.warning("SQL execution failed: %s", exc)
+        raise HTTPException(status_code=422, detail=f"SQL execution failed: {redact_sensitive_error(str(exc))}") from exc
 
     elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
     cols = list(results[0].keys()) if results else []
@@ -753,8 +755,8 @@ def _process_disk_upload(
     except IngestionError:
         raise
     except Exception as exc:
-        LOGGER.error("Upload & auto-analysis pipeline failed: %s", exc)
-        raise HTTPException(status_code=500, detail=f"Failed to process and analyze dataset: {exc}") from exc
+        LOGGER.exception("Upload & auto-analysis pipeline failed: %s", exc)
+        raise HTTPException(status_code=500, detail=f"Failed to process and analyze dataset: {redact_sensitive_error(str(exc))}") from exc
 
 
 def _db_path() -> str:
@@ -850,7 +852,7 @@ def _run_upload_job(
         except Exception as exc:
             LOGGER.exception("upload_job=%s relationship detection failed", job_id)
             detected_rels = []
-            _update_upload_job(job_id, warning=f"Relationship detection failed: {exc}")
+            _update_upload_job(job_id, warning=f"Relationship detection failed: {redact_sensitive_error(str(exc))}")
         LOGGER.info(
             "upload_job=%s stage=relationship_detection elapsed=%.3fs",
             job_id,
@@ -932,7 +934,7 @@ def _run_upload_job(
             job_id,
             status="failed",
             stage="failed",
-            error=str(exc),
+            error=redact_sensitive_error(str(exc)),
             finished_at=time.time(),
             elapsed_seconds=round(elapsed, 3),
         )
@@ -1022,7 +1024,8 @@ async def upload_preview(
     except Exception as exc:
         destination.unlink(missing_ok=True)
         preview_dir.rmdir()
-        raise HTTPException(status_code=400, detail=f"Could not parse uploaded file: {exc}") from exc
+        LOGGER.warning("Upload preview parse failed: %s", exc)
+        raise HTTPException(status_code=400, detail=f"Could not parse uploaded file: {redact_sensitive_error(str(exc))}") from exc
 
     tool = app.state.datapilot.duckdb_tool
     table_name = sanitize_table_name(Path(filename).stem, tool.list_tables())
@@ -1221,7 +1224,8 @@ async def upload(
             job_dir.rmdir()
         except OSError:
             pass
-        raise HTTPException(status_code=400, detail=f"Could not store uploaded files: {exc}") from exc
+        LOGGER.warning("Could not store uploaded files: %s", exc)
+        raise HTTPException(status_code=400, detail=f"Could not store uploaded files: {redact_sensitive_error(str(exc))}") from exc
 
     _prune_upload_jobs()
     _create_upload_job(
@@ -1511,14 +1515,16 @@ def health() -> JSONResponse:
             conn.execute("SELECT 1").fetchone()
         checks["duckdb"] = "ok"
     except Exception as exc:
-        checks["duckdb"] = f"error: {exc}"
+        LOGGER.warning("Health check DuckDB failure: %s", exc)
+        checks["duckdb"] = f"error: {redact_sensitive_error(str(exc))}"
         healthy = False
 
     try:
         UPLOAD_JOB_DIR.mkdir(parents=True, exist_ok=True)
         checks["storage"] = "ok"
     except Exception as exc:
-        checks["storage"] = f"error: {exc}"
+        LOGGER.warning("Health check storage failure: %s", exc)
+        checks["storage"] = f"error: {redact_sensitive_error(str(exc))}"
         healthy = False
 
     SYSTEM_HEALTH_GAUGE.set(1 if healthy else 0)
@@ -1620,7 +1626,8 @@ def append_dataset_records(name: str, request: AppendRecordsRequest) -> JSONResp
             conn.register("_append_df", new_df)
             conn.execute(f'INSERT INTO "{name}" SELECT * FROM _append_df')
     except Exception as exc:
-        raise HTTPException(status_code=422, detail=f"Failed to append records to '{name}': {exc}") from exc
+        LOGGER.warning("Failed to append records to '%s': %s", name, exc)
+        raise HTTPException(status_code=422, detail=f"Failed to append records to '{name}': {redact_sensitive_error(str(exc))}") from exc
 
     tool._invalidate_caches()
     emitted = app.state.datapilot.change_monitor.check_for_changes(tool, app.state.datapilot.event_bus)

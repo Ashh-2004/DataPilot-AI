@@ -36,6 +36,7 @@ class PlannerAgent:
     ) -> None:
         self.duckdb_tool = duckdb_tool
         self.neo4j_tool = neo4j_tool
+        timeout_s = float(os.getenv("OLLAMA_TIMEOUT_SECONDS", "30"))
         self.llm = ChatOllama(
             model=model,
             base_url=base_url,
@@ -43,6 +44,7 @@ class PlannerAgent:
             num_ctx=3072,
             num_predict=600,
             format="json",  # Force Ollama JSON output
+            client_kwargs={"timeout": timeout_s},
         )
         self.rewriter_llm = ChatOllama(
             model=model,
@@ -50,6 +52,7 @@ class PlannerAgent:
             temperature=0,
             num_ctx=1024,
             num_predict=256,
+            client_kwargs={"timeout": timeout_s},
         )
 
     def run(self, state: dict[str, Any]) -> dict[str, Any]:

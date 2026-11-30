@@ -1,8 +1,9 @@
 """Analyzer agent: summarizes results, creates charts, and detects anomalies."""
 
-from typing import Any
-import logging
 import json
+import logging
+import os
+from typing import Any
 
 import pandas as pd
 import sqlglot
@@ -24,7 +25,15 @@ class AnalyzerAgent:
     def __init__(self, model: str, base_url: str, webhook_url: str) -> None:
         self.model = model
         self.base_url = base_url
-        self.llm = ChatOllama(model=model, base_url=base_url, temperature=0.2, num_ctx=2048, num_predict=500)
+        timeout_s = float(os.getenv("OLLAMA_TIMEOUT_SECONDS", "30"))
+        self.llm = ChatOllama(
+            model=model,
+            base_url=base_url,
+            temperature=0.2,
+            num_ctx=2048,
+            num_predict=500,
+            client_kwargs={"timeout": timeout_s},
+        )
         self.anomaly_detector = AnomalyDetector()
         self.alert_router = AlertRouter()
         if webhook_url and not self.alert_router.webhook_url:

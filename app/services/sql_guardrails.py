@@ -32,18 +32,25 @@ _FORBIDDEN_NAMES = {
     "copy", "attach", "detach", "install", "load", "pragma", "export",
     "import", "checkpoint", "vacuum", "call",
     # DuckDB file/network/environment/metadata reading functions
-    "read_csv", "read_csv_auto", "read_parquet", "read_json",
-    "read_json_auto", "read_ndjson", "read_ndjson_auto",
+    "read_csv", "read_csv_auto", "read_csv_objects", "sniff_csv",
+    "read_parquet", "read_json", "read_json_auto", "read_json_objects",
+    "read_ndjson", "read_ndjson_auto", "read_ndjson_objects",
     "read_text", "read_blob", "read_xlsx", "st_read",
     "csv_scan", "json_scan", "parquet_scan", "parquet_metadata", "parquet_schema",
+    "parquet_file_metadata", "parquet_kv_metadata",
     "iceberg_scan", "delta_scan", "query_table",
+    "sqlite_scan", "postgres_scan", "mysql_scan", "httpfs_request",
     "glob", "getenv", "current_setting", "current_database", "version",
-    "duckdb_secrets", "duckdb_tables", "duckdb_columns", "duckdb_databases",
-    "duckdb_extensions", "duckdb_functions", "duckdb_settings", "duckdb_variables",
-    "duckdb_views", "duckdb_indexes", "duckdb_schemas", "duckdb_memory",
-    "duckdb_temporary_files", "pragma_table_info", "pragma_database_list",
-    "pragma_version", "sql_auto_complete",
+    "duckdb_secrets", "duckdb_secret_types", "duckdb_tables", "duckdb_columns",
+    "duckdb_databases", "duckdb_extensions", "duckdb_functions", "duckdb_settings",
+    "duckdb_variables", "duckdb_views", "duckdb_indexes", "duckdb_schemas",
+    "duckdb_memory", "duckdb_temporary_files", "duckdb_logs",
+    "duckdb_prepared_statements", "duckdb_threads", "duckdb_types",
+    "duckdb_constraints", "duckdb_dependencies", "duckdb_optimizers",
+    "pragma_table_info", "pragma_database_list", "pragma_version", "sql_auto_complete",
     "http_get", "sqlite_attach", "postgres_attach",
+    # Resource-exhaustion / DoS functions
+    "repeat", "range", "generate_series", "sleep", "pg_sleep",
 }
 
 _FORBIDDEN_SCHEMAS = {
@@ -74,13 +81,7 @@ def validate_sql(sql: str, table_columns: dict[str, list[str]] | None = None) ->
     if not sql:
         raise SQLValidationError("Empty SQL statement.")
 
-    # --- Quick regex pre-filter for obviously dangerous patterns -----------
-    upper = sql.upper()
-    for keyword in ("COPY", "ATTACH", "INSTALL", "PRAGMA", "EXPORT", "IMPORT"):
-        if re.search(rf"\b{keyword}\b", upper):
-            raise SQLValidationError(f"Forbidden SQL keyword: {keyword}")
-
-    # --- Parse with sqlglot ------------------------------------------------
+    # --- Parse with sqlglot (AST-based validation) -------------------------
     try:
         statements = sqlglot.parse(sql, read="duckdb")
     except ParseError as exc:
@@ -119,7 +120,7 @@ def validate_sql(sql: str, table_columns: dict[str, list[str]] | None = None) ->
         for cte in statement.find_all(exp.CTE)
         if cte.alias_or_name
     }
-    allowed_tables = {t.lower() for t in table_columns.keys()} if table_columns else None
+    allowed_tables = {t.lower() for t in table_columns.keys()} if table_columns is not None else None
     for tbl in statement.find_all(exp.Table):
         tdb = (tbl.db or "").lower()
         tcatalog = (tbl.catalog or "").lower()
@@ -255,12 +256,14 @@ def _ensure_limit(statement: exp.Expression) -> str:
     # Check only the outermost LIMIT (not inner CTE/subquery LIMITs)
     limit_node = statement.args.get("limit")
     if limit_node is not None:
-        # Cap excessive limits
         limit_val = limit_node.expression
-        if isinstance(limit_val, exp.Literal) and limit_val.is_int:
-            val = int(limit_val.this)
-            if val > MAX_ROW_LIMIT:
-                limit_val.set("this", str(MAX_ROW_LIMIT))
+        if not (isinstance(limit_val, exp.Literal) and limit_val.is_int):
+            raise SQLValidationError("LIMIT must be a non-negative integer literal.")
+        val = int(limit_val.this)
+        if val < 0:
+            raise SQLValidationError("LIMIT must be a non-negative integer literal.")
+        if val > MAX_ROW_LIMIT:
+            limit_val.set("this", str(MAX_ROW_LIMIT))
         return statement.sql(dialect="duckdb")
 
     return statement.sql(dialect="duckdb") + f" LIMIT {DEFAULT_ROW_LIMIT}"

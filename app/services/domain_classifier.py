@@ -2,6 +2,7 @@
 
 import json
 import logging
+import os
 import re
 from typing import Any
 
@@ -55,7 +56,15 @@ def classify_domain(
     )
 
     # Attempt 1: Standard LLM call
-    llm = ChatOllama(model=model, base_url=base_url, temperature=0.1, num_ctx=2048, num_predict=500)
+    timeout_s = float(os.getenv("DATAPILOT_CLASSIFIER_TIMEOUT", os.getenv("OLLAMA_TIMEOUT_SECONDS", "12")))
+    llm = ChatOllama(
+        model=model,
+        base_url=base_url,
+        temperature=0.1,
+        num_ctx=2048,
+        num_predict=500,
+        client_kwargs={"timeout": timeout_s},
+    )
     try:
         response = llm.invoke(prompt_text)
         content = response.content if isinstance(response.content, str) else str(response.content)

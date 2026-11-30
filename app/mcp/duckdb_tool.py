@@ -56,6 +56,7 @@ class DuckDBTool:
     def __init__(self, database_path: str) -> None:
         Path(database_path).parent.mkdir(parents=True, exist_ok=True)
         self.database_path = database_path
+        self._lock = threading.RLock()
         self.last_cleaning_report: dict[str, Any] = {}
         self.last_dataset_report: dict[str, Any] = {}
         # Schema profile cache: {table_name: (row_count, profile_text)}
@@ -73,6 +74,15 @@ class DuckDBTool:
 
     def _connect(self) -> duckdb.DuckDBPyConnection:
         return duckdb.connect(self.database_path)
+
+    def _connect_read_only(self) -> duckdb.DuckDBPyConnection:
+        """Open a genuinely read-only DuckDB connection with external access disabled."""
+        if self.database_path == ":memory:":
+            conn = duckdb.connect(":memory:")
+        else:
+            conn = duckdb.connect(self.database_path, read_only=True)
+        conn.execute("SET enable_external_access=false")
+        return conn
 
     def _ensure_metadata_tables(self) -> None:
         """Create metadata tables for cleaning reports, column mappings, dataset reports, and relationships if missing."""
@@ -195,25 +205,34 @@ class DuckDBTool:
         table_cols = self.get_table_columns_map()
         validated_sql = validate_sql(sql, table_columns=table_cols)
         timeout = timeout_seconds if timeout_seconds is not None else QUERY_TIMEOUT_SECONDS
-        with duckdb.connect(self.database_path) as connection:
-            timer = threading.Timer(timeout, connection.interrupt)
-            timer.daemon = True
-            timer.start()
-            try:
-                frame = connection.execute(validated_sql).fetchdf()
-            finally:
-                timer.cancel()
+        with self._lock:
+            with self._connect_read_only() as connection:
+                timer = threading.Timer(timeout, connection.interrupt)
+                timer.daemon = True
+                timer.start()
+                try:
+                    frame = connection.execute(validated_sql).fetchdf()
+                finally:
+                    timer.cancel()
         return frame_to_serializable_records(frame)
 
-    def explain_query(self, sql: str) -> str | None:
-        """Run EXPLAIN to pre-validate SQL. Returns error message or None."""
+    def explain_query(self, sql: str, timeout_seconds: float | None = None) -> str | None:
+        """Run EXPLAIN on a read-only connection to pre-validate SQL. Returns error message or None."""
         table_cols = self.get_table_columns_map()
         try:
             clean_sql = validate_sql(sql, table_columns=table_cols)
         except SQLValidationError as exc:
             return str(exc)
-        with duckdb.connect(self.database_path) as connection:
-            return explain_sql(clean_sql, connection)
+        timeout = timeout_seconds if timeout_seconds is not None else min(QUERY_TIMEOUT_SECONDS, 10)
+        with self._lock:
+            with self._connect_read_only() as connection:
+                timer = threading.Timer(timeout, connection.interrupt)
+                timer.daemon = True
+                timer.start()
+                try:
+                    return explain_sql(clean_sql, connection)
+                finally:
+                    timer.cancel()
 
     # ------------------------------------------------------------------
     # File loading with cleaning pipeline & dataset report assembly
