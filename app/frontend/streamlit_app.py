@@ -685,6 +685,9 @@ with tab_dashboard:
         d_c1, d_c2, d_c3 = st.columns([2, 2, 1])
         with d_c1:
             dash_table = st.selectbox("Dataset", options=dash_datasets, key="dash_table_select")
+            if st.session_state.get("dash_active_table") != dash_table:
+                st.session_state.dash_drill_filters = {}
+                st.session_state.dash_active_table = dash_table
         with d_c2:
             # Fetch columns for metric & hierarchy selection
             dash_cols: list[str] = []
@@ -695,7 +698,14 @@ with tab_dashboard:
             except Exception:
                 pass
             hierarchy = detect_hierarchy(dash_cols)
-            current_filters = dict(st.session_state.dash_drill_filters)
+            raw_filters = dict(st.session_state.dash_drill_filters)
+            current_filters = (
+                {k: v for k, v in raw_filters.items() if k in dash_cols}
+                if dash_cols
+                else raw_filters
+            )
+            if current_filters != raw_filters:
+                st.session_state.dash_drill_filters = current_filters
             active_level = min(len(current_filters), len(hierarchy))
             next_group_by = hierarchy[active_level] if active_level < len(hierarchy) else None
             metric_options = [c for c in dash_cols if c not in hierarchy] or dash_cols
@@ -1224,9 +1234,20 @@ with tab_report:
                             break
 
             if not report_data:
+                report_data = st.session_state.get(f"generated_report_{selected_table}")
+
+            if not report_data:
                 st.warning(f"⚠️ Report for `{selected_table}` is currently being assembled or was not found.")
                 if st.button("🔄 Generate Report for This Table", key=f"gen_rep_{selected_table}", use_container_width=True):
-                    st.rerun()
+                    with st.spinner(f"Generating report for `{selected_table}`..."):
+                        try:
+                            gen_res = api_request("GET", f"/datasets/{selected_table}/report", timeout=30)
+                            gen_res.raise_for_status()
+                            st.session_state[f"generated_report_{selected_table}"] = gen_res.json()
+                            _fetch_datasets_cached.clear()
+                            st.rerun()
+                        except Exception as exc:
+                            st.error(f"Report generation failed: {exc}")
             else:
                 render_dataset_health(report_data)
                 st.markdown("---")
@@ -1460,6 +1481,61 @@ with tab_report:
                     except Exception:
                         pass
 
+                # Section 9: Append Records to Dataset
+                st.markdown("---")
+                with st.expander(f"➕ Append Records to `{selected_table}`", expanded=False):
+                    expected_cols = [c.get("name") for c in columns_list if c.get("name")]
+                    if expected_cols:
+                        st.caption("Expected columns: " + ", ".join(f"`{c}`" for c in expected_cols))
+                    with st.form(f"append_records_form_{selected_table}"):
+                        raw_records_json = st.text_area(
+                            "Records JSON (array of objects or single object)",
+                            value="",
+                            placeholder='[{"col1": "val1", "col2": 123}]',
+                            height=120,
+                            key=f"append_records_input_{selected_table}",
+                        )
+                        append_submitted = st.form_submit_button("➕ Append Records", use_container_width=True)
+                        if append_submitted:
+                            if not raw_records_json.strip():
+                                st.error("Please enter a JSON object or array of record objects.")
+                            else:
+                                try:
+                                    parsed_records = json.loads(raw_records_json)
+                                    if isinstance(parsed_records, dict):
+                                        parsed_records = [parsed_records]
+                                    if not isinstance(parsed_records, list) or not parsed_records or not all(
+                                        isinstance(item, dict) for item in parsed_records
+                                    ):
+                                        st.error("Records must be a non-empty JSON object or array of JSON objects.")
+                                    else:
+                                        with st.spinner(f"Appending {len(parsed_records)} record(s) to `{selected_table}`..."):
+                                            app_res = api_request(
+                                                "POST",
+                                                f"/datasets/{selected_table}/records",
+                                                json={"records": parsed_records},
+                                                timeout=20,
+                                            )
+                                            if app_res.ok:
+                                                app_body = app_res.json()
+                                                _fetch_datasets_cached.clear()
+                                                st.session_state.pop(f"generated_report_{selected_table}", None)
+                                                st.success(
+                                                    f"Appended {app_body.get('appended_rows', len(parsed_records))} row(s) "
+                                                    f"to `{selected_table}` ({len(app_body.get('events_emitted', []))} event(s) emitted)."
+                                                )
+                                            else:
+                                                detail = (
+                                                    app_res.json().get("detail", app_res.text)
+                                                    if "application/json" in app_res.headers.get("content-type", "")
+                                                    else app_res.text
+                                                )
+                                                st.error(f"Append failed: {detail}")
+                                except json.JSONDecodeError as exc:
+                                    st.error(f"Invalid JSON: {exc}")
+                                except Exception as exc:
+                                    st.error(f"Append failed: {exc}")
+
 # =============================================================================
 # TAB 3: Cross-Table Relationships & Joins
 # =============================================================================
@@ -1582,14 +1658,16 @@ with tab_relations:
                 if status != "confirmed":
                     if st.button("✅ Confirm", key=f"conf_{rel_id}", use_container_width=True):
                         try:
-                            api_request("POST", f"/relationships/{rel_id}/confirm", timeout=10)
+                            conf_resp = api_request("POST", f"/relationships/{rel_id}/confirm", timeout=10)
+                            conf_resp.raise_for_status()
                             st.rerun()
                         except Exception as e:
                             st.error(f"Failed to confirm: {e}")
                 else:
                     if st.button("❌ Reject", key=f"rej_{rel_id}", use_container_width=True):
                         try:
-                            api_request("POST", f"/relationships/{rel_id}/reject", timeout=10)
+                            rej_resp = api_request("POST", f"/relationships/{rel_id}/reject", timeout=10)
+                            rej_resp.raise_for_status()
                             st.rerun()
                         except Exception as e:
                             st.error(f"Failed to reject: {e}")
@@ -1712,8 +1790,12 @@ with tab_history:
                     st.markdown(f"**📋 Result Snapshot ({item.get('row_count', len(snap_df)):,} rows):**")
                     render_safe_table(snap_df)
                     chart_cfg = item.get("chart")
-                    if isinstance(chart_cfg, dict) and chart_cfg.get("x") in snap_df and chart_cfg.get("y") in snap_df:
-                        render_plotly_chart(chart_cfg, df_override=snap_df, key=f"history_chart_{aid}_{idx_hist}")
+                    if isinstance(chart_cfg, dict):
+                        c_type = str(chart_cfg.get("chart_type") or chart_cfg.get("type") or "").lower()
+                        c_x = chart_cfg.get("x")
+                        c_y = chart_cfg.get("y")
+                        if c_x in snap_df.columns and (c_type == "histogram" or c_y in snap_df.columns):
+                            render_plotly_chart(chart_cfg, df_override=snap_df, key=f"history_chart_{aid}_{idx_hist}")
 
                 act1, act2 = st.columns([1, 1])
                 with act1:
@@ -1896,12 +1978,44 @@ with tab_activity:
         with auto_c1:
             st.subheader("KPI Monitors")
             if st.button("▶️ Evaluate Monitors Now", key="eval_monitors_btn"):
-                try:
-                    ev_m = api_request("POST", "/automation/monitors/evaluate", timeout=20)
-                    if ev_m.ok:
-                        st.success("Monitors evaluated.")
-                except Exception as exc:
-                    st.error(f"Evaluation failed: {exc}")
+                with st.spinner("Evaluating KPI monitors..."):
+                    try:
+                        ev_m = api_request("POST", "/automation/monitors/evaluate", timeout=20)
+                        ev_m.raise_for_status()
+                        st.success(f"Monitors evaluated ({ev_m.json().get('triggered', 0)} triggered).")
+                    except Exception as exc:
+                        st.error(f"Evaluation failed: {exc}")
+            with st.form("create_kpi_monitor_form"):
+                st.markdown("**Create KPI Monitor**")
+                km_tbl = st.text_input("Table Name", "", key="km_tbl")
+                km_met = st.text_input("Metric Column", "", key="km_met")
+                km_op = st.selectbox("Operator", [">", ">=", "<", "<="], key="km_op")
+                km_thresh = st.number_input("Threshold Value", value=100.0, key="km_thresh")
+                km_pct = st.number_input("Pct Change Threshold (0 = disabled)", min_value=0.0, value=0.0, key="km_pct")
+                km_date = st.text_input("Date Column (optional)", "", key="km_date")
+                if st.form_submit_button("➕ Create KPI Monitor", use_container_width=True):
+                    if not km_tbl.strip() or not km_met.strip():
+                        st.error("Table Name and Metric Column are required.")
+                    else:
+                        km_payload: dict[str, Any] = {
+                            "table_name": km_tbl.strip(),
+                            "metric": km_met.strip(),
+                            "operator": km_op,
+                            "threshold": float(km_thresh),
+                            "enabled": True,
+                        }
+                        if km_pct > 0:
+                            km_payload["pct_change_threshold"] = float(km_pct)
+                        if km_date.strip():
+                            km_payload["date_col"] = km_date.strip()
+                        try:
+                            with st.spinner("Creating KPI monitor..."):
+                                km_res = api_request("POST", "/automation/monitors", json=km_payload, timeout=10)
+                                km_res.raise_for_status()
+                            st.success("KPI monitor created!")
+                            st.rerun()
+                        except Exception as exc:
+                            st.error(f"Failed to create monitor: {exc}")
             try:
                 m_res = api_request("GET", "/automation/monitors", timeout=10)
                 if m_res.ok and m_res.json():
@@ -1920,14 +2034,58 @@ with tab_activity:
 
         with auto_c2:
             st.subheader("Scheduled Reports")
+            with st.form("create_schedule_form"):
+                st.markdown("**Create Scheduled Report**")
+                sc_tbl = st.text_input("Table Name", "", key="sc_tbl")
+                sc_freq = st.selectbox("Frequency", ["daily", "weekly", "monthly"], key="sc_freq")
+                sc_val = st.text_input("Value Column (optional)", "", key="sc_val")
+                sc_date = st.text_input("Date Column (optional)", "", key="sc_date")
+                sc_rec = st.text_input("Recipient (optional)", "", key="sc_rec")
+                if st.form_submit_button("➕ Create Schedule", use_container_width=True):
+                    if not sc_tbl.strip():
+                        st.error("Table Name is required.")
+                    else:
+                        sc_payload: dict[str, Any] = {
+                            "table_name": sc_tbl.strip(),
+                            "frequency": sc_freq,
+                            "recipient": sc_rec.strip(),
+                            "enabled": True,
+                        }
+                        if sc_val.strip():
+                            sc_payload["value_col"] = sc_val.strip()
+                        if sc_date.strip():
+                            sc_payload["date_col"] = sc_date.strip()
+                        try:
+                            with st.spinner("Creating scheduled report..."):
+                                sc_res = api_request("POST", "/automation/schedules", json=sc_payload, timeout=10)
+                                sc_res.raise_for_status()
+                            st.success("Scheduled report created!")
+                            st.rerun()
+                        except Exception as exc:
+                            st.error(f"Failed to create schedule: {exc}")
+            schedules_list: list[dict[str, Any]] = []
             try:
                 s_res = api_request("GET", "/automation/schedules", timeout=10)
                 if s_res.ok and s_res.json():
-                    render_safe_table(pd.DataFrame(s_res.json()))
+                    schedules_list = s_res.json()
+                    render_safe_table(pd.DataFrame(schedules_list))
                 else:
                     st.caption("No scheduled reports configured.")
             except Exception:
                 pass
+            if schedules_list:
+                sched_ids = [str(s["schedule_id"]) for s in schedules_list if s.get("schedule_id")]
+                if sched_ids:
+                    chosen_sched = st.selectbox("Select Schedule to Run", options=sched_ids, key="run_sched_select")
+                    if st.button("▶️ Run Selected Schedule Now", key="run_sched_btn", use_container_width=True):
+                        with st.spinner(f"Running schedule `{chosen_sched}`..."):
+                            try:
+                                run_res = api_request("POST", f"/automation/schedules/{chosen_sched}/run", timeout=30)
+                                run_res.raise_for_status()
+                                st.success(f"Schedule `{chosen_sched}` executed.")
+                                st.rerun()
+                            except Exception as exc:
+                                st.error(f"Schedule execution failed: {exc}")
             try:
                 sr_res = api_request("GET", "/automation/schedules/runs", params={"limit": 10}, timeout=10)
                 if sr_res.ok and sr_res.json():
