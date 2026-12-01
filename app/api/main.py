@@ -1393,6 +1393,45 @@ def get_dataset_report_html(name: str, version: int | None = None) -> HTMLRespon
         return HTMLResponse(content=html_content)
 
 
+@app.delete("/datasets/{name}", dependencies=[Depends(require_admin_auth)])
+def delete_dataset(name: str) -> JSONResponse:
+    """Delete a dataset, its version/raw tables, metadata, and Knowledge Graph nodes."""
+    dp = app.state.datapilot
+    try:
+        result = dp.duckdb_tool.delete_dataset(name)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except Exception as exc:
+        LOGGER.exception("Failed to delete dataset '%s': %s", name, exc)
+        raise HTTPException(
+            status_code=500,
+            detail=f"Failed to delete dataset: {redact_sensitive_error(str(exc))}",
+        ) from exc
+
+    try:
+        dp.neo4j_tool.delete_table_graph(name)
+    except Exception as exc:
+        LOGGER.warning("Neo4j delete_table_graph failed for '%s': %s", name, exc)
+
+    try:
+        dp.event_bus.publish(
+            ActivityEvent(
+                event_type="dataset_deleted",
+                title="Dataset deleted",
+                message=f"Deleted dataset '{name}' and associated metadata.",
+                table_name=name,
+                severity="info",
+                metadata={"dropped_tables": result.get("dropped_tables", [])},
+            )
+        )
+    except Exception as ev_exc:
+        LOGGER.debug("Event emission failed on DELETE /datasets/%s: %s", name, ev_exc)
+
+    return JSONResponse(content=result)
+
+
 @app.post("/reset", dependencies=[Depends(require_admin_auth)])
 def reset() -> dict[str, str]:
     """Clear all user tables from DuckDB and reset database and knowledge graph state."""

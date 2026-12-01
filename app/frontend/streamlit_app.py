@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import time
 from pathlib import Path
 from typing import Any
@@ -15,6 +16,70 @@ import requests
 import streamlit as st
 
 API_URL = os.getenv("API_URL", "http://localhost:8000")
+MAX_CHAT_MESSAGES = max(1, int(os.getenv("DATAPILOT_MAX_CHAT_MESSAGES", "40")))
+MAX_CHAT_DATAFRAMES = max(1, int(os.getenv("DATAPILOT_MAX_CHAT_DATAFRAMES", "10")))
+
+
+def _prune_chat_messages(
+    messages: list[dict[str, Any]],
+    max_messages: int = MAX_CHAT_MESSAGES,
+    max_dataframes: int = MAX_CHAT_DATAFRAMES,
+) -> list[dict[str, Any]]:
+    """Bound chat history length and DataFrame retention while preserving text, SQL, and context."""
+    trimmed = list(messages[-max_messages:]) if max_messages > 0 else []
+    kept_dfs = 0
+    for msg in reversed(trimmed):
+        df = msg.get("data_frame")
+        if df is not None:
+            if kept_dfs < max_dataframes:
+                kept_dfs += 1
+            else:
+                msg.pop("data_frame", None)
+                msg.pop("chart", None)
+    return trimmed
+
+
+def _clear_workspace_session_state(state: Any) -> None:
+    """Clear workspace-specific session state after a successful /reset while preserving user preferences."""
+    state["messages"] = []
+    state["last_upload"] = None
+    state["pending_preview"] = None
+    state["dash_drill_filters"] = {}
+    state.pop("dash_active_table", None)
+    state.pop("report_question_submitted", None)
+
+    exact_keys = (
+        "sql_explorer_query",
+        "sql_explorer_input",
+        "sql_explorer_result",
+        "sql_explorer_error",
+        "sql_explorer_last_default",
+        "sql_explorer_last_prog",
+        "sql_show_schemas",
+        "history_search_input",
+        "dash_table_select",
+        "dash_metric_select",
+        "ml_table_select",
+        "run_sched_select",
+    )
+    for k in exact_keys:
+        state.pop(k, None)
+
+    prefixes = (
+        "ml_res_",
+        "generated_report_",
+        "report_html_",
+        "ver_cmp_res_",
+        "ver_from_",
+        "ver_to_",
+        "append_records_input_",
+        "show_export_",
+        "chat_csv_",
+        "chat_chart_",
+    )
+    for k in list(state.keys()):
+        if isinstance(k, str) and k.startswith(prefixes):
+            state.pop(k, None)
 
 
 def build_browser_ws_url(public_api_url: str | None = None, internal_api_url: str | None = None) -> str | None:
@@ -40,6 +105,137 @@ def build_browser_ws_url(public_api_url: str | None = None, internal_api_url: st
     return f"{ws_scheme}://{parsed.netloc}{base_path}/ws/events"
 
 
+_UNSAFE_ERROR_RE = re.compile(
+    r"(?i)("
+    r"traceback|stack\s*trace|file\s+\"|\bline\s+\d+\b|"
+    r"[a-z]:\\|/(?:app|home|usr|var|etc|tmp|users)/|"
+    r"bearer\s+[a-z0-9._-]+|x-api-key|api[_-]?key|password|secret|token|"
+    r"(?:bolt|redis|postgres(?:ql)?|mysql)://|sk-[a-z0-9]{8,}|"
+    r"\b(?:select|insert|update|delete|drop|alter|create|from|where|join|duckdb|sqlite|psycopg|sqlalchemy|sqlglot)\b"
+    r")"
+)
+
+
+def _extract_response_error(resp: Any) -> str:
+    """Return a sanitized, status-aware error message without exposing internal or secret details."""
+    status_code = getattr(resp, "status_code", None)
+    code_label = f"HTTP {status_code}" if isinstance(status_code, int) else "Request failed"
+
+    if isinstance(status_code, int) and status_code >= 500:
+        return f"{code_label}: Server error while processing the request. Please try again."
+    if status_code == 401:
+        return "HTTP 401: Authentication required or invalid credentials."
+    if status_code == 403:
+        return "HTTP 403: Permission denied for this operation."
+    if status_code == 404:
+        return "HTTP 404: Requested resource was not found."
+
+    try:
+        headers = getattr(resp, "headers", None)
+        ct = headers.get("content-type", "") if hasattr(headers, "get") else ""
+        if "application/json" in str(ct).lower():
+            data = resp.json()
+            if isinstance(data, dict):
+                detail = data.get("detail") or data.get("message") or data.get("error")
+                if isinstance(detail, str):
+                    clean = " ".join(detail.strip().splitlines())
+                    if clean and len(clean) <= 240 and not _UNSAFE_ERROR_RE.search(clean):
+                        return f"{code_label}: {clean}"
+    except Exception:
+        pass
+
+    if status_code in (400, 422):
+        return f"{code_label}: Request validation failed."
+    return f"{code_label}: Request could not be processed."
+
+
+def _sync_sql_explorer_state(
+    state: Any,
+    sql_datasets: list[str],
+    default_sql: str,
+) -> None:
+    """Keep sql_explorer_input synchronized with programmatic updates and default table switches."""
+    last_default = state.get("sql_explorer_last_default")
+    current_input = state.get("sql_explorer_input")
+    prog_query = state.get("sql_explorer_query")
+    last_prog = state.get("sql_explorer_last_prog")
+
+    if prog_query and prog_query != last_prog:
+        state["sql_explorer_input"] = prog_query
+        state["sql_explorer_last_prog"] = prog_query
+    elif current_input is None or (
+        last_default is not None
+        and current_input == last_default
+        and default_sql != last_default
+    ):
+        state["sql_explorer_input"] = default_sql
+        state["sql_explorer_query"] = default_sql
+        state["sql_explorer_last_prog"] = default_sql
+
+    state["sql_explorer_last_default"] = default_sql
+
+
+def _safe_nonneg_int(value: Any, default: int = 0) -> int:
+    """Parse a non-negative integer safely, falling back to default on null/bool/malformed input."""
+    if value is None or isinstance(value, bool):
+        return default
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return default
+    return parsed if parsed >= 0 else default
+
+
+def _poll_upload_job(
+    job_id: str,
+    total_files: int = 1,
+    *,
+    max_polls: int = 600,
+    poll_interval: float = 1.0,
+) -> dict[str, Any]:
+    """Poll an upload job with bounded progress updates, malformed-payload guards, and timeout handling."""
+    progress = st.progress(0.0, text="Upload queued...")
+    total_hint = max(_safe_nonneg_int(total_files, 1), 1)
+    for _ in range(max_polls):
+        status_response = api_request("GET", f"/jobs/{job_id}", timeout=10)
+        status_response.raise_for_status()
+        status = status_response.json()
+        if not isinstance(status, dict):
+            raise RuntimeError(f"Upload job {job_id} returned a malformed status payload.")
+
+        completed_files = _safe_nonneg_int(status.get("completed_files"), 0)
+        denom = _safe_nonneg_int(status.get("total_files"), total_hint)
+        if denom <= 0:
+            denom = total_hint
+        ratio = max(0.0, min(completed_files / denom, 0.99))
+        stage = str(status.get("stage") or "Processing")
+        progress.progress(ratio, text=f"{stage} ({completed_files}/{denom} files)")
+
+        job_status = str(status.get("status") or "").strip().lower()
+        if job_status == "completed":
+            result_response = api_request("GET", f"/jobs/{job_id}/result", timeout=30)
+            result_response.raise_for_status()
+            result_payload = result_response.json()
+            if not isinstance(result_payload, dict):
+                raise RuntimeError(f"Upload job {job_id} returned a malformed result payload.")
+            progress.progress(1.0, text="Analysis completed")
+            return result_payload
+        if job_status == "failed":
+            raise RuntimeError(status.get("error") or "Background upload analysis failed.")
+        if job_status in {"cancelled", "canceled"}:
+            raise RuntimeError(f"Upload job {job_id} was cancelled.")
+        if job_status not in {"queued", "pending", "running", "processing"}:
+            raise RuntimeError(
+                status.get("error")
+                or f"Upload job {job_id} terminated with unexpected status '{job_status or 'missing'}'."
+            )
+        if poll_interval > 0:
+            time.sleep(poll_interval)
+    raise TimeoutError(
+        f"Upload job {job_id} timed out after {max_polls} polls. Check the Live Activity Feed for background status."
+    )
+
+
 def get_api_headers(admin: bool = False) -> dict[str, str]:
     """Build authentication headers for DataPilot backend API requests without exposing secrets to the browser."""
     headers: dict[str, str] = {}
@@ -63,17 +259,103 @@ def api_request(method: str, path: str, *, admin: bool = False, **kwargs: Any) -
     return requests.request(method=method.upper(), url=url, headers=headers, **kwargs)
 
 
+class _UncachedHttpError(RuntimeError):
+    """Raised inside @st.cache_data helpers so HTTP errors are never cached."""
+
+
+def _auth_cache_key(admin: bool = False) -> str:
+    """Return the active credential string for cache isolation across auth contexts."""
+    headers = get_api_headers(admin=admin)
+    return headers.get("X-API-Key", "")
+
+
 @st.cache_data(ttl=5, show_spinner=False)
 def _fetch_datasets_cached(api_url: str, api_key: str) -> list[dict[str, Any]]:
-    """Cache /datasets across tabs within a short TTL to avoid 3x duplicate calls per rerun."""
+    """Cache /datasets across tabs within a short TTL to avoid duplicate calls per rerun."""
     headers = {"X-API-Key": api_key} if api_key else {}
     resp = requests.get(f"{api_url}/datasets", headers=headers, timeout=10)
-    return resp.json() if resp.ok else []
+    if not resp.ok:
+        raise _UncachedHttpError(_extract_response_error(resp))
+    return resp.json()
 
 
 def get_datasets_list() -> list[dict[str, Any]]:
     """Return cached dataset summaries using current server-side API credentials."""
-    return _fetch_datasets_cached(API_URL, os.getenv("DATAPILOT_API_KEY", "").strip())
+    try:
+        return _fetch_datasets_cached(API_URL, _auth_cache_key())
+    except _UncachedHttpError:
+        return []
+
+
+@st.cache_data(ttl=10, show_spinner=False)
+def _fetch_dataset_report_cached(api_url: str, api_key: str, table_name: str) -> dict[str, Any]:
+    headers = {"X-API-Key": api_key} if api_key else {}
+    resp = requests.get(f"{api_url}/datasets/{table_name}/report", headers=headers, timeout=15)
+    if not resp.ok:
+        raise _UncachedHttpError(_extract_response_error(resp))
+    return resp.json()
+
+
+@st.cache_data(ttl=10, show_spinner=False)
+def _fetch_dataset_versions_cached(api_url: str, api_key: str, table_name: str) -> list[dict[str, Any]]:
+    headers = {"X-API-Key": api_key} if api_key else {}
+    resp = requests.get(f"{api_url}/datasets/{table_name}/versions", headers=headers, timeout=10)
+    if not resp.ok:
+        raise _UncachedHttpError(_extract_response_error(resp))
+    return resp.json()
+
+
+@st.cache_data(ttl=10, show_spinner=False)
+def _fetch_dataset_comparisons_cached(api_url: str, api_key: str, table_name: str, limit: int = 10) -> list[dict[str, Any]]:
+    headers = {"X-API-Key": api_key} if api_key else {}
+    resp = requests.get(f"{api_url}/datasets/{table_name}/comparisons", params={"limit": limit}, headers=headers, timeout=10)
+    if not resp.ok:
+        raise _UncachedHttpError(_extract_response_error(resp))
+    return resp.json()
+
+
+@st.cache_data(ttl=10, show_spinner=False)
+def _fetch_relationships_cached(api_url: str, api_key: str) -> list[dict[str, Any]]:
+    headers = {"X-API-Key": api_key} if api_key else {}
+    resp = requests.get(f"{api_url}/relationships", headers=headers, timeout=10)
+    if not resp.ok:
+        raise _UncachedHttpError(_extract_response_error(resp))
+    return resp.json()
+
+
+@st.cache_data(ttl=10, show_spinner=False)
+def _fetch_history_cached(api_url: str, api_key: str, endpoint: str, query: str, limit: int = 50) -> list[dict[str, Any]]:
+    headers = {"X-API-Key": api_key} if api_key else {}
+    params: dict[str, Any] = {"q": query, "limit": limit} if query else {"limit": limit}
+    resp = requests.get(f"{api_url}{endpoint}", params=params, headers=headers, timeout=10)
+    if not resp.ok:
+        raise _UncachedHttpError(_extract_response_error(resp))
+    return resp.json()
+
+
+@st.cache_data(ttl=10, show_spinner=False)
+def _fetch_automation_cached(api_url: str, api_key: str, path: str, limit: int | None = None) -> list[dict[str, Any]]:
+    headers = {"X-API-Key": api_key} if api_key else {}
+    params = {"limit": limit} if limit is not None else None
+    resp = requests.get(f"{api_url}{path}", params=params, headers=headers, timeout=10)
+    if not resp.ok:
+        raise _UncachedHttpError(_extract_response_error(resp))
+    return resp.json()
+
+
+def _invalidate_frontend_caches(scope: str = "all") -> None:
+    """Invalidate targeted read-only frontend caches after successful mutations."""
+    if scope in {"all", "datasets"}:
+        _fetch_datasets_cached.clear()
+        _fetch_dataset_report_cached.clear()
+        _fetch_dataset_versions_cached.clear()
+        _fetch_dataset_comparisons_cached.clear()
+    if scope in {"all", "relationships"}:
+        _fetch_relationships_cached.clear()
+    if scope in {"all", "history"}:
+        _fetch_history_cached.clear()
+    if scope in {"all", "automation"}:
+        _fetch_automation_cached.clear()
 
 st.set_page_config(
     page_title="DataPilot AI | Conversational Data Scientist",
@@ -82,43 +364,50 @@ st.set_page_config(
     initial_sidebar_state="expanded",
 )
 
-# Custom CSS for ChatGPT/Gemini style aesthetics
+# Custom CSS for ChatGPT/Gemini style aesthetics (theme-aware for Light & Dark modes)
 st.markdown(
     """
     <style>
     .stApp {
-        background-color: #0e1117;
+        background-color: var(--background-color);
+        color: var(--text-color);
     }
     .chat-card {
-        background-color: #1e222d;
+        background-color: var(--secondary-background-color);
+        color: var(--text-color);
         border-radius: 12px;
         padding: 16px;
         margin-bottom: 12px;
-        border: 1px solid #2a2f3d;
+        border: 1px solid rgba(128, 128, 128, 0.25);
     }
     .metric-badge {
-        background-color: #262730;
+        background-color: var(--secondary-background-color);
+        color: var(--text-color);
+        border: 1px solid rgba(128, 128, 128, 0.2);
         border-radius: 8px;
         padding: 8px 12px;
         display: inline-block;
         margin-right: 8px;
     }
     .issue-card-high {
-        background-color: #2d1e1e;
+        background-color: rgba(239, 68, 68, 0.12);
+        color: var(--text-color);
         border-left: 4px solid #ef4444;
         padding: 12px;
         border-radius: 6px;
         margin-bottom: 8px;
     }
     .issue-card-medium {
-        background-color: #2d261e;
+        background-color: rgba(245, 158, 11, 0.12);
+        color: var(--text-color);
         border-left: 4px solid #f59e0b;
         padding: 12px;
         border-radius: 6px;
         margin-bottom: 8px;
     }
     .issue-card-low {
-        background-color: #1e262d;
+        background-color: rgba(59, 130, 246, 0.12);
+        color: var(--text-color);
         border-left: 4px solid #3b82f6;
         padding: 12px;
         border-radius: 6px;
@@ -157,14 +446,28 @@ def load_uploaded_dataframe(file: Any, filename: str, sheet_name: str | None = N
         tmp_path.unlink(missing_ok=True)
 
 
-def render_safe_table(df: pd.DataFrame) -> None:
-    """Render dataframe safely using Streamlit dataframe or HTML table fallback if PyArrow is restricted."""
+def render_safe_table(df: pd.DataFrame, max_rows: int = 500) -> None:
+    """Render dataframe safely with a display row cap without mutating the underlying DataFrame."""
     if df.empty:
         return
+    total_rows = len(df)
+    display_df = df.iloc[:max_rows] if max_rows > 0 and total_rows > max_rows else df
+    if max_rows > 0 and total_rows > max_rows:
+        st.caption(f"Showing first {max_rows:,} of {total_rows:,} rows. Use Export CSV for complete data.")
     try:
-        st.dataframe(df, use_container_width=True)
+        st.dataframe(display_df, use_container_width=True)
     except Exception:
-        st.table(df.head(25))
+        st.table(display_df.head(25))
+
+
+def _build_chat_csv_export(df: pd.DataFrame) -> str:
+    """Serialize complete DataFrame to CSV only when requested for export."""
+    return df.to_csv(index=False)
+
+
+def _build_chat_chart_html(fig: Any) -> str:
+    """Serialize Plotly figure to standalone HTML only when requested for export."""
+    return fig.to_html(full_html=True, include_plotlyjs="cdn")
 
 
 def render_plotly_chart(chart: Any, df_override: pd.DataFrame | None = None, key: str | None = None, on_select: str | None = None) -> Any:
@@ -422,20 +725,10 @@ with st.sidebar:
                     ap_res.raise_for_status()
                     job = ap_res.json()
                     job_id = job["job_id"]
-                    for _ in range(600):
-                        s_res = api_request("GET", f"/jobs/{job_id}", timeout=10)
-                        s_res.raise_for_status()
-                        st_json = s_res.json()
-                        if st_json.get("status") == "completed":
-                            r_res = api_request("GET", f"/jobs/{job_id}/result", timeout=30)
-                            r_res.raise_for_status()
-                            st.session_state.last_upload = r_res.json()
-                            st.session_state.pending_preview = None
-                            _fetch_datasets_cached.clear()
-                            st.rerun()
-                        if st_json.get("status") == "failed":
-                            raise RuntimeError(st_json.get("error", "Approved upload failed."))
-                        time.sleep(1)
+                    st.session_state.last_upload = _poll_upload_job(job_id, total_files=1)
+                    st.session_state.pending_preview = None
+                    _invalidate_frontend_caches("all")
+                    st.rerun()
                 except Exception as exc:
                     st.error(f"Approval failed: {exc}")
         with ap_c2:
@@ -474,32 +767,9 @@ with st.sidebar:
                 if not job_id:
                     raise RuntimeError("Backend did not return an upload job ID.")
 
-                progress = st.progress(0.0, text="Upload queued...")
-                upload_data = None
-                for _ in range(600):
-                    status_response = api_request("GET", f"/jobs/{job_id}", timeout=10)
-                    status_response.raise_for_status()
-                    status = status_response.json()
-                    completed_files = status.get("completed_files", 0)
-                    total_files = max(status.get("total_files", len(uploaded)), 1)
-                    progress.progress(
-                        min(completed_files / total_files, 0.99),
-                        text=f"{status.get('stage', 'Processing')} ({completed_files}/{total_files} files)",
-                    )
-                    if status.get("status") == "completed":
-                        result_response = api_request("GET", f"/jobs/{job_id}/result", timeout=30)
-                        result_response.raise_for_status()
-                        upload_data = result_response.json()
-                        progress.progress(1.0, text="Analysis completed")
-                        break
-                    if status.get("status") == "failed":
-                        raise RuntimeError(status.get("error", "Background upload analysis failed."))
-                    time.sleep(1)
-
-                if upload_data is None:
-                    raise TimeoutError(f"Upload job {job_id} did not complete within the polling window.")
+                upload_data = _poll_upload_job(job_id, total_files=len(uploaded))
                 st.session_state.last_upload = upload_data
-                _fetch_datasets_cached.clear()
+                _invalidate_frontend_caches("all")
 
                 if "tables" in upload_data:
                     tbl_list = ", ".join([f"`{t}`" for t in upload_data["tables"]])
@@ -509,7 +779,6 @@ with st.sidebar:
                 st.rerun()
             except Exception as e:
                 st.error(f"Upload and analysis failed: {e}")
-                st.stop()
 
     if st.session_state.last_upload:
         last_up = st.session_state.last_upload
@@ -533,9 +802,8 @@ with st.sidebar:
         except Exception as exc:
             st.error(f"Database reset failed: {exc}")
         else:
-            st.session_state.messages = []
-            st.session_state.last_upload = None
-            _fetch_datasets_cached.clear()
+            _clear_workspace_session_state(st.session_state)
+            _invalidate_frontend_caches("all")
             st.success("Database and chat history cleared!")
             st.rerun()
 
@@ -600,12 +868,15 @@ def process_question(user_prompt: str) -> None:
                 "error": result.get("error"),
             }
             st.session_state.messages.append(assistant_msg)
+            st.session_state.messages = _prune_chat_messages(st.session_state.messages)
+            _invalidate_frontend_caches("history")
 
         except requests.RequestException as exc:
             err_msg = f"Query failed: {exc}"
             if exc.response is not None:
                 err_msg += f" ({exc.response.text})"
             st.session_state.messages.append({"role": "assistant", "content": f"⚠️ {err_msg}"})
+            st.session_state.messages = _prune_chat_messages(st.session_state.messages)
 
     st.rerun()
 
@@ -635,25 +906,32 @@ with tab_chat:
             df = msg.get("data_frame")
             if df is not None and not df.empty:
                 render_safe_table(df)
-                st.download_button(
-                    label="📥 Export Results CSV",
-                    data=df.to_csv(index=False),
-                    file_name=f"query_results_{idx_msg}.csv",
-                    mime="text/csv",
-                    key=f"chat_csv_{idx_msg}",
-                )
+            fig = None
             if "chart" in msg and msg["chart"] and df is not None and not df.empty:
                 chart = msg["chart"]
                 if chart.get("x") in df.columns and (chart.get("y") in df.columns or chart.get("chart_type") == "histogram"):
                     fig = render_plotly_chart(chart, df_override=df, key=f"chat_chart_{idx_msg}")
+            if (df is not None and not df.empty) or fig is not None:
+                if st.checkbox("📥 Export CSV / Chart HTML", value=False, key=f"show_export_{idx_msg}"):
+                    exp_c1, exp_c2 = st.columns(2)
+                    if df is not None and not df.empty:
+                        with exp_c1:
+                            st.download_button(
+                                label="📥 Export Results CSV",
+                                data=_build_chat_csv_export(df),
+                                file_name=f"query_results_{idx_msg}.csv",
+                                mime="text/csv",
+                                key=f"chat_csv_{idx_msg}",
+                            )
                     if fig is not None:
-                        st.download_button(
-                            label="📥 Export Chart (HTML)",
-                            data=fig.to_html(full_html=True, include_plotlyjs="cdn"),
-                            file_name=f"chart_{idx_msg}.html",
-                            mime="text/html",
-                            key=f"chat_chart_dl_{idx_msg}",
-                        )
+                        with exp_c2:
+                            st.download_button(
+                                label="📥 Export Chart (HTML)",
+                                data=_build_chat_chart_html(fig),
+                                file_name=f"chart_{idx_msg}.html",
+                                mime="text/html",
+                                key=f"chat_chart_dl_{idx_msg}",
+                            )
             if msg.get("error"):
                 st.error(f"Execution error: {msg['error']}")
             anom_det = msg.get("anomaly_details")
@@ -697,8 +975,8 @@ with tab_dashboard:
     dash_datasets = []
     try:
         dash_datasets = [d["table_name"] for d in get_datasets_list()]
-    except Exception:
-        pass
+    except Exception as exc:
+        st.warning(f"Could not load datasets for Dashboard: {exc}")
 
     if not dash_datasets:
         st.info("ℹ️ Upload a dataset in the sidebar to launch the Interactive Dashboard.")
@@ -716,9 +994,8 @@ with tab_dashboard:
             # Fetch columns for metric & hierarchy selection
             dash_cols: list[str] = []
             try:
-                rep_r = api_request("GET", f"/datasets/{dash_table}/report", timeout=10)
-                if rep_r.ok:
-                    dash_cols = [c["name"] for c in rep_r.json().get("profile", {}).get("columns", [])]
+                rep_json = _fetch_dataset_report_cached(API_URL, _auth_cache_key(), dash_table)
+                dash_cols = [c["name"] for c in rep_json.get("profile", {}).get("columns", [])]
             except Exception:
                 pass
             hierarchy = detect_hierarchy(dash_cols)
@@ -771,6 +1048,8 @@ with tab_dashboard:
             )
             if dd_res.ok:
                 drill_payload = dd_res.json()
+            else:
+                st.error(f"Dashboard query failed ({_extract_response_error(dd_res)})")
         except Exception as exc:
             st.error(f"Dashboard query failed: {exc}")
 
@@ -882,20 +1161,29 @@ with tab_sql:
         st.info("ℹ️ Upload a dataset in the sidebar to run SQL queries.")
     else:
         with st.expander("📚 Available Tables & Columns", expanded=False):
-            for tbl_name in sql_datasets:
-                try:
-                    rep_r = api_request("GET", f"/datasets/{tbl_name}/report", timeout=10)
-                    if rep_r.ok:
-                        cols_meta = rep_r.json().get("profile", {}).get("columns", [])
+            sch_c1, sch_c2 = st.columns([3, 1])
+            with sch_c1:
+                show_schemas = st.checkbox("Load table & column schemas", value=False, key="sql_show_schemas")
+            with sch_c2:
+                if st.button("🔄 Refresh Schemas", key="sql_refresh_schemas_btn", use_container_width=True):
+                    _invalidate_frontend_caches("datasets")
+                    st.rerun()
+            if show_schemas:
+                for tbl_name in sql_datasets:
+                    try:
+                        rep_json = _fetch_dataset_report_cached(API_URL, _auth_cache_key(), tbl_name)
+                        cols_meta = rep_json.get("profile", {}).get("columns", [])
                         cols_str = ", ".join(f"`{c['name']}` ({c.get('type', 'TEXT')})" for c in cols_meta)
                         st.markdown(f"- **`{tbl_name}`**: {cols_str}")
-                except Exception:
-                    st.markdown(f"- **`{tbl_name}`**")
+                    except Exception:
+                        st.markdown(f"- **`{tbl_name}`**")
+            else:
+                st.caption("Tables: " + ", ".join(f"`{t}`" for t in sql_datasets) + " — enable **Load table & column schemas** to inspect columns.")
 
         default_sql = f'SELECT * FROM "{sql_datasets[0]}" LIMIT 10;'
+        _sync_sql_explorer_state(st.session_state, sql_datasets, default_sql)
         sql_input = st.text_area(
             "SQL Query (SELECT / WITH only)",
-            value=st.session_state.get("sql_explorer_query", default_sql),
             height=140,
             key="sql_explorer_input",
         )
@@ -968,9 +1256,8 @@ with tab_ml:
         ml_table = st.selectbox("Select Dataset", options=ml_datasets, key="ml_table_select")
         ml_cols_meta: list[dict[str, Any]] = []
         try:
-            rep_r = api_request("GET", f"/datasets/{ml_table}/report", timeout=10)
-            if rep_r.ok:
-                ml_cols_meta = rep_r.json().get("profile", {}).get("columns", [])
+            ml_rep = _fetch_dataset_report_cached(API_URL, _auth_cache_key(), ml_table)
+            ml_cols_meta = ml_rep.get("profile", {}).get("columns", [])
         except Exception:
             pass
 
@@ -1240,9 +1527,7 @@ with tab_report:
         if selected_table:
             report_data = None
             try:
-                r_res = api_request("GET", f"/datasets/{selected_table}/report", timeout=15)
-                if r_res.ok:
-                    report_data = r_res.json()
+                report_data = _fetch_dataset_report_cached(API_URL, _auth_cache_key(), selected_table)
             except Exception as exc:
                 st.caption(f"Note: API report query: {exc}")
 
@@ -1268,7 +1553,8 @@ with tab_report:
                             gen_res = api_request("GET", f"/datasets/{selected_table}/report", timeout=30)
                             gen_res.raise_for_status()
                             st.session_state[f"generated_report_{selected_table}"] = gen_res.json()
-                            _fetch_datasets_cached.clear()
+                            st.session_state.pop(f"report_html_{selected_table}", None)
+                            _invalidate_frontend_caches("datasets")
                             st.rerun()
                         except Exception as exc:
                             st.error(f"Report generation failed: {exc}")
@@ -1350,7 +1636,14 @@ with tab_report:
                     for idx, q_text in enumerate(suggested_qs[:5]):
                         with q_cols[idx % len(q_cols)]:
                             if st.button(f"❓ {q_text}", key=f"sq_btn_{idx}"):
+                                st.session_state["report_question_submitted"] = q_text
                                 process_question(q_text)
+                    submitted_q = st.session_state.pop("report_question_submitted", None)
+                    if submitted_q:
+                        st.success(
+                            f'Question submitted to **💬 Chat Assistant**: "{submitted_q}". '
+                            "Open the **💬 Chat Assistant** tab to view the full response."
+                        )
 
                 st.markdown("---")
 
@@ -1409,38 +1702,43 @@ with tab_report:
 
                 st.markdown("---")
 
-                # Section 7: Download Dataset Reports
+                # Section 7: Download Dataset Reports (lazy HTML fetch)
                 st.subheader("📥 Download Dataset Report")
                 st.caption("Export this dataset analysis as a self-contained HTML file (with inline CSS) or raw JSON.")
 
-                html_report_content = None
-                try:
-                    html_res = api_request("GET", f"/datasets/{selected_table}/report.html", timeout=15)
-                    if html_res.ok and html_res.text.strip():
-                        html_report_content = html_res.text
-                except Exception:
-                    pass
-
-                # Fallback to local report renderer if API endpoint was slow/unreachable
-                if not html_report_content:
-                    try:
-                        from app.services.report_renderer import render_report_html
-                        html_report_content = render_report_html(report_data)
-                    except Exception as e:
-                        st.caption(f"Client-side renderer notice: {e}")
+                html_cache_key = f"report_html_{selected_table}"
+                html_report_content = st.session_state.get(html_cache_key)
 
                 dl_col1, dl_col2 = st.columns(2)
                 with dl_col1:
-                    if html_report_content:
+                    if not html_report_content:
+                        if st.button("📄 Prepare HTML Report", key=f"prep_html_btn_{selected_table}", use_container_width=True):
+                            with st.spinner("Preparing HTML report..."):
+                                fetched_html = None
+                                try:
+                                    html_res = api_request("GET", f"/datasets/{selected_table}/report.html", timeout=15)
+                                    if html_res.ok and html_res.text.strip():
+                                        fetched_html = html_res.text
+                                except Exception:
+                                    pass
+                                if not fetched_html:
+                                    try:
+                                        from app.services.report_renderer import render_report_html
+                                        fetched_html = render_report_html(report_data)
+                                    except Exception as e:
+                                        st.warning(f"HTML report unavailable: {e}")
+                                if fetched_html:
+                                    st.session_state[html_cache_key] = fetched_html
+                                    st.rerun()
+                    else:
                         st.download_button(
                             label="📥 Download Self-Contained HTML Report",
                             data=html_report_content,
                             file_name=f"{selected_table}_dataset_report.html",
                             mime="text/html",
+                            key=f"dl_html_btn_{selected_table}",
                             use_container_width=True,
                         )
-                    else:
-                        st.button("📥 HTML Report Unavailable", disabled=True, use_container_width=True)
 
                 with dl_col2:
                     st.download_button(
@@ -1456,9 +1754,7 @@ with tab_report:
                 st.subheader("🧬 Dataset Version History & Comparison")
                 versions_list: list[dict[str, Any]] = []
                 try:
-                    v_res = api_request("GET", f"/datasets/{selected_table}/versions", timeout=10)
-                    if v_res.ok:
-                        versions_list = v_res.json()
+                    versions_list = _fetch_dataset_versions_cached(API_URL, _auth_cache_key(), selected_table)
                 except Exception:
                     pass
 
@@ -1486,6 +1782,7 @@ with tab_report:
                                     )
                                     if cmp_res.ok:
                                         st.session_state[f"ver_cmp_res_{selected_table}"] = cmp_res.json()
+                                        _fetch_dataset_comparisons_cached.clear()
                                     else:
                                         st.error(f"Comparison failed: {cmp_res.text}")
                                 except Exception as exc:
@@ -1498,10 +1795,10 @@ with tab_report:
                         st.caption("Upload a newer version of this dataset to compare schema, row, KPI, and quality changes.")
 
                     try:
-                        hist_cmp_res = api_request("GET", f"/datasets/{selected_table}/comparisons", params={"limit": 10}, timeout=10)
-                        if hist_cmp_res.ok and hist_cmp_res.json():
+                        hist_cmps = _fetch_dataset_comparisons_cached(API_URL, _auth_cache_key(), selected_table, 10)
+                        if hist_cmps:
                             with st.expander("Past Version Comparisons", expanded=False):
-                                render_safe_table(pd.DataFrame(hist_cmp_res.json()))
+                                render_safe_table(pd.DataFrame(hist_cmps))
                     except Exception:
                         pass
 
@@ -1543,7 +1840,9 @@ with tab_report:
                                             if app_res.ok:
                                                 app_body = app_res.json()
                                                 _fetch_datasets_cached.clear()
+                                                _invalidate_frontend_caches("datasets")
                                                 st.session_state.pop(f"generated_report_{selected_table}", None)
+                                                st.session_state.pop(f"report_html_{selected_table}", None)
                                                 st.success(
                                                     f"Appended {app_body.get('appended_rows', len(parsed_records))} row(s) "
                                                     f"to `{selected_table}` ({len(app_body.get('events_emitted', []))} event(s) emitted)."
@@ -1574,19 +1873,20 @@ with tab_relations:
             try:
                 detect_resp = api_request("POST", "/relationships/detect", timeout=30)
                 if detect_resp.ok:
+                    _invalidate_frontend_caches("relationships")
                     st.success("Scanned tables for relationships!")
                     st.rerun()
+                else:
+                    st.error(f"Detection failed ({_extract_response_error(detect_resp)})")
             except Exception as e:
                 st.error(f"Detection failed: {e}")
 
     # Fetch relationships
     relationships = []
     try:
-        r_resp = api_request("GET", "/relationships", timeout=10)
-        if r_resp.ok:
-            relationships = r_resp.json()
-    except Exception:
-        pass
+        relationships = _fetch_relationships_cached(API_URL, _auth_cache_key())
+    except Exception as exc:
+        st.warning(f"Could not load relationships: {exc}")
 
     with c_stat:
         confirmed_count = sum(1 for r in relationships if r.get("status") == "confirmed")
@@ -1684,6 +1984,7 @@ with tab_relations:
                         try:
                             conf_resp = api_request("POST", f"/relationships/{rel_id}/confirm", timeout=10)
                             conf_resp.raise_for_status()
+                            _invalidate_frontend_caches("relationships")
                             st.rerun()
                         except Exception as e:
                             st.error(f"Failed to confirm: {e}")
@@ -1692,6 +1993,7 @@ with tab_relations:
                         try:
                             rej_resp = api_request("POST", f"/relationships/{rel_id}/reject", timeout=10)
                             rej_resp.raise_for_status()
+                            _invalidate_frontend_caches("relationships")
                             st.rerun()
                         except Exception as e:
                             st.error(f"Failed to reject: {e}")
@@ -1701,6 +2003,7 @@ with tab_relations:
                     try:
                         del_rel_res = api_request("DELETE", f"/relationships/{rel_id}", admin=True, timeout=10)
                         del_rel_res.raise_for_status()
+                        _invalidate_frontend_caches("relationships")
                         st.rerun()
                     except Exception as e:
                         st.error(f"Failed to delete: {e}")
@@ -1730,7 +2033,9 @@ with tab_relations:
                 submitted = st.form_submit_button("Save Relationship", use_container_width=True)
 
                 if submitted:
-                    if not src_col.strip() or not tgt_col.strip():
+                    if src_tbl == tgt_tbl:
+                        st.error("Source and target tables must be different.")
+                    elif not src_col.strip() or not tgt_col.strip():
                         st.error("Please specify both from and to columns.")
                     else:
                         payload = {
@@ -1746,6 +2051,7 @@ with tab_relations:
                         try:
                             save_resp = api_request("POST", "/relationships", json=payload, timeout=10)
                             if save_resp.ok:
+                                _invalidate_frontend_caches("relationships")
                                 st.success("Custom relationship saved!")
                                 st.rerun()
                             else:
@@ -1768,15 +2074,15 @@ with tab_history:
         st.write("")
         st.write("")
         if st.button("🔄 Refresh", key="refresh_history_btn", use_container_width=True):
+            _invalidate_frontend_caches("history")
             st.rerun()
 
     history_items: list[dict[str, Any]] = []
     try:
         endpoint = "/history/search" if history_search.strip() else "/history"
-        params = {"q": history_search.strip(), "limit": 50} if history_search.strip() else {"limit": 50}
-        h_res = api_request("GET", endpoint, params=params, timeout=10)
-        if h_res.ok:
-            history_items = h_res.json()
+        history_items = _fetch_history_cached(
+            API_URL, _auth_cache_key(), endpoint, history_search.strip(), 50
+        )
     except Exception as exc:
         st.warning(f"Could not load analysis history: {exc}")
 
@@ -1837,12 +2143,14 @@ with tab_history:
                             "limitations": item.get("limitations") or [],
                             "table_name": tbl,
                         })
+                        st.session_state.messages = _prune_chat_messages(st.session_state.messages)
                         st.success("Analysis reopened in the Chat Assistant tab!")
                 with act2:
                     if st.button("🗑️ Delete Analysis", key=f"del_hist_{aid}", use_container_width=True):
                         try:
                             del_res = api_request("DELETE", f"/history/{aid}", admin=True, timeout=10)
                             if del_res.ok:
+                                _invalidate_frontend_caches("history")
                                 st.rerun()
                             else:
                                 st.error(f"Delete failed: {del_res.text}")
@@ -1954,19 +2262,24 @@ with tab_activity:
                 if chk_res.ok:
                     cnt = len(chk_res.json().get("events_emitted", []))
                     st.success(f"Checked updates ({cnt} event(s) emitted).")
+                else:
+                    st.error(f"Update check failed ({_extract_response_error(chk_res)})")
             except Exception as exc:
                 st.error(f"Update check failed: {exc}")
 
-    @st.fragment(run_every=5)
-    def render_live_activity_fragment() -> None:
+    def _render_activity_events_body(event_filter: str) -> None:
         try:
             params: dict[str, Any] = {"limit": 30}
-            if ev_filter != "All":
-                params["event_type"] = ev_filter
+            if event_filter != "All":
+                params["event_type"] = event_filter
             res = api_request("GET", "/events", params=params, timeout=5)
-            events = res.json() if res.ok else []
-        except Exception:
-            events = []
+            if not res.ok:
+                st.warning(f"Could not load activity events ({_extract_response_error(res)})")
+                return
+            events = res.json()
+        except Exception as exc:
+            st.warning(f"Could not load activity events: {exc}")
+            return
 
         if not events:
             st.info("No activity events recorded yet.")
@@ -1978,7 +2291,25 @@ with tab_activity:
             ts = str(ev.get("created_at", ""))[:19].replace("T", " ")
             st.markdown(f"{icon} **`{ev.get('event_type')}`** — {ev.get('title')}  \n{ev.get('message')} · _{ts}_")
 
-    render_live_activity_fragment()
+    @st.fragment(run_every=5)
+    def _poll_activity_fragment(event_filter: str) -> None:
+        _render_activity_events_body(event_filter)
+
+    act_c1, act_c2 = st.columns([2, 1])
+    with act_c1:
+        auto_refresh_events = st.checkbox(
+            "🔄 Auto-refresh (5s)",
+            value=False,
+            key="activity_auto_refresh",
+        )
+    with act_c2:
+        if st.button("🔄 Refresh Events", key="activity_manual_refresh_btn", use_container_width=True):
+            st.rerun()
+
+    if auto_refresh_events:
+        _poll_activity_fragment(ev_filter)
+    else:
+        _render_activity_events_body(ev_filter)
 
     with st.expander("🚨 Register KPI Threshold Rule", expanded=False):
         with st.form("kpi_threshold_form"):
@@ -1987,7 +2318,9 @@ with tab_activity:
             t_op = st.selectbox("Operator", [">", ">=", "<", "<="])
             t_val = st.number_input("Threshold Value", value=100.0)
             if st.form_submit_button("Save Threshold Rule"):
-                if t_tbl.strip() and t_met.strip():
+                if not t_tbl.strip() or not t_met.strip():
+                    st.warning("Please provide both Table Name and Metric Column.")
+                else:
                     try:
                         r = api_request(
                             "POST",
@@ -1997,6 +2330,8 @@ with tab_activity:
                         )
                         if r.ok:
                             st.success("Threshold rule registered!")
+                        else:
+                            st.error(f"Failed to register rule ({_extract_response_error(r)})")
                     except Exception as exc:
                         st.error(f"Failed to register rule: {exc}")
 
@@ -2009,6 +2344,7 @@ with tab_activity:
                     try:
                         ev_m = api_request("POST", "/automation/monitors/evaluate", timeout=20)
                         ev_m.raise_for_status()
+                        _invalidate_frontend_caches("automation")
                         st.success(f"Monitors evaluated ({ev_m.json().get('triggered', 0)} triggered).")
                     except Exception as exc:
                         st.error(f"Evaluation failed: {exc}")
@@ -2039,23 +2375,24 @@ with tab_activity:
                             with st.spinner("Creating KPI monitor..."):
                                 km_res = api_request("POST", "/automation/monitors", json=km_payload, timeout=10)
                                 km_res.raise_for_status()
+                            _invalidate_frontend_caches("automation")
                             st.success("KPI monitor created!")
                             st.rerun()
                         except Exception as exc:
                             st.error(f"Failed to create monitor: {exc}")
             try:
-                m_res = api_request("GET", "/automation/monitors", timeout=10)
-                if m_res.ok and m_res.json():
-                    render_safe_table(pd.DataFrame(m_res.json()))
+                monitors_data = _fetch_automation_cached(API_URL, _auth_cache_key(), "/automation/monitors")
+                if monitors_data:
+                    render_safe_table(pd.DataFrame(monitors_data))
                 else:
                     st.caption("No KPI monitors configured.")
             except Exception:
                 pass
             try:
-                inv_res = api_request("GET", "/automation/investigations", params={"limit": 10}, timeout=10)
-                if inv_res.ok and inv_res.json():
+                inv_data = _fetch_automation_cached(API_URL, _auth_cache_key(), "/automation/investigations", 10)
+                if inv_data:
                     st.markdown("**Recent Investigations**")
-                    render_safe_table(pd.DataFrame(inv_res.json()))
+                    render_safe_table(pd.DataFrame(inv_data))
             except Exception:
                 pass
 
@@ -2086,15 +2423,15 @@ with tab_activity:
                             with st.spinner("Creating scheduled report..."):
                                 sc_res = api_request("POST", "/automation/schedules", json=sc_payload, timeout=10)
                                 sc_res.raise_for_status()
+                            _invalidate_frontend_caches("automation")
                             st.success("Scheduled report created!")
                             st.rerun()
                         except Exception as exc:
                             st.error(f"Failed to create schedule: {exc}")
             schedules_list: list[dict[str, Any]] = []
             try:
-                s_res = api_request("GET", "/automation/schedules", timeout=10)
-                if s_res.ok and s_res.json():
-                    schedules_list = s_res.json()
+                schedules_list = _fetch_automation_cached(API_URL, _auth_cache_key(), "/automation/schedules")
+                if schedules_list:
                     render_safe_table(pd.DataFrame(schedules_list))
                 else:
                     st.caption("No scheduled reports configured.")
@@ -2109,14 +2446,15 @@ with tab_activity:
                             try:
                                 run_res = api_request("POST", f"/automation/schedules/{chosen_sched}/run", timeout=30)
                                 run_res.raise_for_status()
+                                _invalidate_frontend_caches("automation")
                                 st.success(f"Schedule `{chosen_sched}` executed.")
                                 st.rerun()
                             except Exception as exc:
                                 st.error(f"Schedule execution failed: {exc}")
             try:
-                sr_res = api_request("GET", "/automation/schedules/runs", params={"limit": 10}, timeout=10)
-                if sr_res.ok and sr_res.json():
+                sr_data = _fetch_automation_cached(API_URL, _auth_cache_key(), "/automation/schedules/runs", 10)
+                if sr_data:
                     st.markdown("**Recent Schedule Runs**")
-                    render_safe_table(pd.DataFrame(sr_res.json()))
+                    render_safe_table(pd.DataFrame(sr_data))
             except Exception:
                 pass

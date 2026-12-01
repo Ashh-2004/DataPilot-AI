@@ -46,3 +46,7 @@ data/upload_previews/
 scratch/
 tmp/
 temp/
+
+# Frontend dependencies & Vite cache
+node_modules/
+.vite/

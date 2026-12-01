@@ -194,6 +194,61 @@ class DuckDBTool:
             self._invalidate_caches()
             self._clear_pipeline_cache()
 
+    def delete_dataset(self, table_name: str) -> dict[str, Any]:
+        """Delete a user dataset, its raw/version snapshot tables, and associated metadata."""
+        cleaned = (table_name or "").strip()
+        if not cleaned or cleaned.startswith("_") or cleaned.endswith("__raw") or "__v" in cleaned:
+            raise ValueError(f"Invalid dataset name '{table_name}'.")
+
+        with self._lock:
+            user_tables = self.list_user_tables(force_refresh=True)
+            if cleaned not in user_tables:
+                raise KeyError(f"Dataset '{cleaned}' not found.")
+
+            with self._connect() as conn:
+                all_tables = [row[0] for row in conn.execute("SHOW TABLES").fetchall()]
+                version_prefix = f"{cleaned}__v"
+                tables_to_drop = [
+                    t
+                    for t in all_tables
+                    if t == cleaned
+                    or t == f"{cleaned}__raw"
+                    or (t.startswith(version_prefix) and t[len(version_prefix):].isdigit())
+                ]
+                for tbl in tables_to_drop:
+                    conn.execute(f'DROP TABLE IF EXISTS "{tbl}"')
+
+                for stmt, params in [
+                    ("DELETE FROM _cleaning_reports WHERE table_name = ?", [cleaned]),
+                    ("DELETE FROM _column_mappings WHERE table_name = ?", [cleaned]),
+                    ("DELETE FROM _dataset_reports WHERE table_name = ?", [cleaned]),
+                    (
+                        "DELETE FROM _table_relationships WHERE from_table = ? OR to_table = ?",
+                        [cleaned, cleaned],
+                    ),
+                ]:
+                    try:
+                        conn.execute(stmt, params)
+                    except Exception:
+                        LOGGER.warning("Failed executing %s during dataset deletion", stmt, exc_info=True)
+
+                if "_version_comparisons" in all_tables:
+                    try:
+                        conn.execute(
+                            "DELETE FROM _version_comparisons WHERE table_name = ?",
+                            [cleaned],
+                        )
+                    except Exception:
+                        LOGGER.warning("Failed clearing _version_comparisons for '%s'", cleaned, exc_info=True)
+
+            self._invalidate_caches()
+            self._clear_pipeline_cache()
+            return {
+                "table_name": cleaned,
+                "dropped_tables": tables_to_drop,
+                "deleted": True,
+            }
+
     def _invalidate_caches(self) -> None:
         """Clear all in-memory schema and profile caches after a table change."""
         with self._lock:

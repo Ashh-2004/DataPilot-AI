@@ -1,0 +1,1 @@
+{"root":["./src/app.tsx","./src/main.tsx","./src/api/client.ts","./src/components/layout/commandshell.tsx","./src/pages/aianalystpage.tsx","./src/pages/datasetidepage.tsx","./src/pages/graphreportspage.tsx","./src/pages/mlstudiopage.tsx","./src/pages/overviewpage.tsx","./src/pages/sqlworkbenchpage.tsx","./src/types/datapilot.ts"],"version":"5.7.3"}
