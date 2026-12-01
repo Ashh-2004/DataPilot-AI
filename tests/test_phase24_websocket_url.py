@@ -28,9 +28,11 @@ def _load_ws_helper():
 
 def test_docker_compose_preserves_internal_api_url_and_sets_public_api_url():
     compose = yaml.safe_load(Path("docker-compose.yml").read_text(encoding="utf-8"))
-    fe_env = compose["services"]["frontend"]["environment"]
-    assert fe_env["API_URL"] == "http://api:8000"
-    assert fe_env["PUBLIC_API_URL"] == "${PUBLIC_API_URL:-http://localhost:8000}"
+    fe = compose["services"]["frontend"]
+    assert fe["build"]["target"] == "frontend"
+    nginx_conf = Path("infra/nginx.conf").read_text(encoding="utf-8")
+    assert "http://api:8000/" in nginx_conf
+    assert "http://api:8000/ws/" in nginx_conf
 
 
 def test_build_browser_ws_url_http_https_and_invalid_fallbacks():

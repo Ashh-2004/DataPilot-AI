@@ -4,7 +4,10 @@ import { AppProvider, useApp } from "./context/AppContext";
 import { AppShell } from "./components/layout/AppShell";
 import { LoadingSkeleton } from "./components/ui/StateViews";
 import { pageTransitionVariants } from "./lib/motion";
-import { OverviewPage } from "./pages/OverviewPage";
+
+const OverviewPage = lazy(() =>
+  import("./pages/OverviewPage").then((m) => ({ default: m.OverviewPage }))
+);
 
 const DataWorkspacePage = lazy(() =>
   import("./pages/DataWorkspacePage").then((m) => ({

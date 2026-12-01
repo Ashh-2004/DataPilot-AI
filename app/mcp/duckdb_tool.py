@@ -524,43 +524,44 @@ class DuckDBTool:
         """Return list of all loaded datasets with latest version and report summary (instant non-blocking)."""
         # API uploads write directly to DuckDB, so they bypass load_dataset's
         # normal cache invalidation path.
-        user_tables = self.list_user_tables(force_refresh=True)
-        summaries: list[dict[str, Any]] = []
-        with self._connect() as conn:
-            for tbl in user_tables:
-                row = conn.execute(
-                    "SELECT report FROM _dataset_reports WHERE table_name = ? ORDER BY version DESC LIMIT 1",
-                    [tbl],
-                ).fetchone()
-                if row and row[0]:
-                    try:
-                        report = json.loads(row[0])
-                        summaries.append({
-                            "table_name": tbl,
-                            "version": report.get("version", 1),
-                            "rows_clean": report.get("rows_clean", 0),
-                            "domain": report.get("domain", {}).get("domain", "Unknown"),
-                            "clean_score": report.get("quality", {}).get("clean_score", 0),
-                            "report": {"version": report.get("version", 1), "title": report.get("title", "")},
-                        })
-                        continue
-                    except Exception:
-                        pass
+        with self._lock:
+            user_tables = self.list_user_tables(force_refresh=True)
+            summaries: list[dict[str, Any]] = []
+            with self._connect() as conn:
+                for tbl in user_tables:
+                    row = conn.execute(
+                        "SELECT report FROM _dataset_reports WHERE table_name = ? ORDER BY version DESC LIMIT 1",
+                        [tbl],
+                    ).fetchone()
+                    if row and row[0]:
+                        try:
+                            report = json.loads(row[0])
+                            summaries.append({
+                                "table_name": tbl,
+                                "version": report.get("version", 1),
+                                "rows_clean": report.get("rows_clean", 0),
+                                "domain": report.get("domain", {}).get("domain", "Unknown"),
+                                "clean_score": report.get("quality", {}).get("clean_score", 0),
+                                "report": {"version": report.get("version", 1), "title": report.get("title", "")},
+                            })
+                            continue
+                        except Exception:
+                            pass
 
-                # If no report saved yet, provide instant lightweight summary
-                try:
-                    cnt = conn.execute(f'SELECT COUNT(*) FROM "{tbl}"').fetchone()[0]
-                except Exception:
-                    cnt = 0
-                summaries.append({
-                    "table_name": tbl,
-                    "version": 1,
-                    "rows_clean": cnt,
-                    "domain": "General",
-                    "clean_score": 100,
-                    "report": None,
-                })
-        return summaries
+                    # If no report saved yet, provide instant lightweight summary
+                    try:
+                        cnt = conn.execute(f'SELECT COUNT(*) FROM "{tbl}"').fetchone()[0]
+                    except Exception:
+                        cnt = 0
+                    summaries.append({
+                        "table_name": tbl,
+                        "version": 1,
+                        "rows_clean": cnt,
+                        "domain": "General",
+                        "clean_score": 100,
+                        "report": None,
+                    })
+            return summaries
 
     @staticmethod
     def _read_file(file_path: str, suffix: str) -> pd.DataFrame:
@@ -626,8 +627,8 @@ class DuckDBTool:
             )
         return "\n".join(lines)
 
-    def schema_context(self) -> str:
-        """Return a rich schema profile and confirmed relationships for all user tables.
+    def schema_context(self, tables: list[str] | None = None) -> str:
+        """Return a rich schema profile and confirmed relationships for all (or scoped) user tables.
         Profiles are cached per-table keyed by (table_name, row_count) so repeated queries
         do not re-run all the profiling SQL.
         """
@@ -639,10 +640,18 @@ class DuckDBTool:
         if not user_tables:
             return "No tables are loaded."
 
+        if tables is not None:
+            scoped_set = {t.lower() for t in tables}
+            target_tables = [t for t in user_tables if t.lower() in scoped_set]
+            if not target_tables:
+                target_tables = user_tables
+        else:
+            target_tables = user_tables
+
         profile_parts: list[str] = []
         row_counts: dict[str, int] = {}
         with duckdb.connect(self.database_path) as conn:
-            for table in user_tables:
+            for table in target_tables:
                 if table.startswith("_") or table.endswith("__raw"):
                     continue
                 try:
@@ -665,6 +674,8 @@ class DuckDBTool:
                 LOGGER.warning("Failed to profile table %s for schema_context", table, exc_info=True)
 
         schema_text = "\n\n".join(profile_parts) if profile_parts else "No tables are loaded."
+        if tables is not None and len(target_tables) == 1:
+            return schema_text
         rel_text = self.relationships_prompt_text(status="confirmed")
         return f"{schema_text}\n\n{rel_text}"
 

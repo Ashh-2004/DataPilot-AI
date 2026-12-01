@@ -509,3 +509,59 @@ export interface ScheduleRun {
   error?: string | null;
   executed_at: string;
 }
+
+export interface CleanTransformationStep {
+  step: string;
+  action: string;
+  rows_before: number;
+  rows_after: number;
+  columns_affected: number;
+  cells_modified?: number;
+  detail: string;
+}
+
+export interface CleanOptions {
+  drop_duplicates?: boolean;
+  drop_negative_values?: boolean;
+  drop_invalid_dates?: boolean;
+  drop_missing_critical?: boolean;
+  normalize_casing?: boolean;
+  impute_nulls?: boolean;
+}
+
+export interface CleanPreviewResponse {
+  dry_run: boolean;
+  table_name: string;
+  rows_before: number;
+  rows_after: number;
+  columns_before: string[];
+  columns_after: string[];
+  column_mapping: Record<string, string>;
+  transformations: CleanTransformationStep[];
+  removed_rows?: Record<string, unknown>[];
+  drop_duplicates?: boolean;
+  drop_negative_values?: boolean;
+  drop_invalid_dates?: boolean;
+  drop_missing_critical?: boolean;
+  cells_changed?: number;
+  has_changes?: boolean;
+  report: Record<string, unknown>;
+  warnings: string[];
+  before_preview: Record<string, unknown>[];
+  after_preview: Record<string, unknown>[];
+}
+
+export interface ApplyCleanResponse {
+  table_name: string;
+  version: number;
+  rows_before: number;
+  rows_after: number;
+  columns_before: string[];
+  columns_after: string[];
+  raw_score: number;
+  clean_score: number;
+  transformations: CleanTransformationStep[];
+  removed_rows?: Record<string, unknown>[];
+  warnings: string[];
+  report: DatasetReport;
+}

@@ -32,3 +32,4 @@ class PipelineState(TypedDict, total=False):
     retry_count: int
     final_sql: str | None
     schema_context: str  # injected schema profile text
+    is_aggregated: bool

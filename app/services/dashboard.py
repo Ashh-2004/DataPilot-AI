@@ -52,12 +52,30 @@ def recommend_chart_spec(
     y_col = numeric_cols[0]
     q_lower = question.lower()
 
-    # 1. Time-series -> line chart
+    # 0. Suppress charts on 1x1 scalar KPIs (e.g. total_revenue, avg_order_value)
+    if len(df) == 1 and len(numeric_cols) == 1 and not cat_cols and not date_cols:
+        return None
+
+    # Honor explicit chart type requested in question
+    explicit_type: str | None = None
+    if any(k in q_lower for k in ("line chart", "line graph", "line plot")):
+        explicit_type = "line"
+    elif any(k in q_lower for k in ("area chart", "area graph")):
+        explicit_type = "area"
+    elif any(k in q_lower for k in ("pie chart", "donut chart")):
+        explicit_type = "pie"
+    elif any(k in q_lower for k in ("scatter plot", "scatter chart")):
+        explicit_type = "scatter"
+    elif any(k in q_lower for k in ("bar chart", "bar graph", "column chart")):
+        explicit_type = "bar"
+
+    # 1. Time-series -> line chart (or explicit type)
     if date_cols and len(df) >= 2:
         x_col = date_cols[0]
+        ctype = explicit_type or "line"
         return {
-            "chart_type": "line",
-            "type": "line",
+            "chart_type": ctype,
+            "type": ctype,
             "title": f"{y_col} over {x_col}",
             "x": x_col,
             "y": y_col,
@@ -75,11 +93,12 @@ def recommend_chart_spec(
             "alternatives": ["histogram", "box"],
         }
 
-    # 3. Two+ numeric columns with no categorical axis -> scatter
+    # 3. Two+ numeric columns with no categorical axis -> scatter (or explicit type)
     if len(numeric_cols) >= 2 and not cat_cols:
+        ctype = explicit_type or "scatter"
         return {
-            "chart_type": "scatter",
-            "type": "scatter",
+            "chart_type": ctype,
+            "type": ctype,
             "title": f"{numeric_cols[1]} vs {numeric_cols[0]}",
             "x": numeric_cols[0],
             "y": numeric_cols[1],
@@ -91,6 +110,15 @@ def recommend_chart_spec(
         x_col = cat_cols[0]
         n_unique = int(df[x_col].nunique(dropna=True))
         wants_share = any(k in q_lower for k in ("share", "proportion", "percentage", "breakdown", "split"))
+        if explicit_type:
+            return {
+                "chart_type": explicit_type,
+                "type": explicit_type,
+                "title": f"{y_col} by {x_col}",
+                "x": x_col,
+                "y": y_col,
+                "alternatives": ["bar", "line", "pie"] if n_unique <= 8 else ["bar", "line"],
+            }
         if wants_share and 2 <= n_unique <= 6:
             return {
                 "chart_type": "pie",

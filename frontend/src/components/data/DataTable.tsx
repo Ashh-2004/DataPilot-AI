@@ -27,8 +27,9 @@ export function exportRowsToCsv(
 }
 
 export function formatCellValue(val: unknown): string {
-  if (val === null || val === undefined) return "—";
+  if (val === null || val === undefined || val === "") return "—";
   if (typeof val === "number") {
+    if (Number.isNaN(val)) return "—";
     if (Number.isInteger(val)) return val.toLocaleString();
     return val.toLocaleString(undefined, { maximumFractionDigits: 4 });
   }
@@ -61,7 +62,13 @@ export function DataTable({
   const resolvedColumns = useMemo(() => {
     if (columns && columns.length > 0) return columns;
     if (rows.length === 0) return [];
-    return Object.keys(rows[0]);
+    const keySet = new Set<string>();
+    for (const r of rows) {
+      if (r && typeof r === "object") {
+        for (const k of Object.keys(r)) keySet.add(k);
+      }
+    }
+    return Array.from(keySet);
   }, [columns, rows]);
 
   const sortedRows = useMemo(() => {
@@ -163,12 +170,21 @@ export function DataTable({
               >
                 {resolvedColumns.map((col) => {
                   const val = row[col];
-                  const isNumeric = typeof val === "number";
+                  const isEmpty =
+                    val === null ||
+                    val === undefined ||
+                    val === "" ||
+                    (typeof val === "number" && Number.isNaN(val));
+                  const isNumeric = typeof val === "number" && !Number.isNaN(val);
                   return (
                     <td
                       key={col}
-                      className={`max-w-[260px] truncate whitespace-nowrap px-3.5 py-1.5 text-[#F4F1EA] ${
-                        isNumeric ? "tabular-nums text-right font-mono text-[12px]" : ""
+                      className={`min-w-[48px] max-w-[260px] truncate whitespace-nowrap px-3.5 py-1.5 ${
+                        isEmpty
+                          ? "text-[#7A8699]"
+                          : isNumeric
+                          ? "tabular-nums text-right font-mono text-[12px] text-[#F4F1EA]"
+                          : "text-[#F4F1EA]"
                       }`}
                       title={formatCellValue(val)}
                     >

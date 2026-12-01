@@ -18,6 +18,7 @@ from app.services.agent_security import redact_sensitive_error, sanitize_prompt_
 from app.services.sql_guardrails import (
     SQLValidationError,
     check_join_row_explosion,
+    strip_ansi_codes,
     validate_sql,
 )
 
@@ -76,19 +77,42 @@ class ExecutorAgent:
         from app.api.main import SQL_FAILURE_COUNT, SQL_RETRY_COUNT
 
         plan = state.get("plan", {})
-        if plan.get("intent") in ("clarification_needed", "schema_lookup"):
+        if plan.get("intent") in (
+            "clarification_needed",
+            "schema_lookup",
+            "dataset_cleaning_preview",
+            "dataset_profile",
+            "formatting_check",
+        ):
             msg = (
                 plan.get("schema_message")
                 or plan.get("clarification_message")
                 or "Could you please clarify which table you would like to query?"
             )
+            intent_val = plan.get("intent")
+            out_results: list[dict[str, Any]] = []
+            out_cols: list[str] = []
+            if intent_val == "schema_lookup":
+                out_cols = list(plan.get("columns", []))
+            elif intent_val == "dataset_profile":
+                out_results = list(plan.get("profile_rows", []))
+                out_cols = ["column", "type", "null_pct", "distinct_count", "min", "max"] if out_results else []
+            elif intent_val == "formatting_check":
+                out_results = list(plan.get("formatting_findings", []))
+                out_cols = list(plan.get("columns", [])) if out_results else []
+            elif intent_val == "dataset_cleaning_preview":
+                preview = plan.get("cleaning_preview", {})
+                out_results = list(preview.get("after_preview", []))
+                out_cols = list(preview.get("columns_after", [])) if out_results else []
+
             return {
-                "results": [],
-                "columns": list(plan.get("columns", [])) if plan.get("intent") == "schema_lookup" else [],
+                "results": out_results,
+                "columns": out_cols,
                 "final_sql": None,
                 "sql_attempts": [],
                 "retry_count": 0,
                 "error": None,
+                "is_aggregated": False,
                 "answer": msg,
                 "key_insights": [],
                 "limitations": [],
@@ -118,6 +142,7 @@ class ExecutorAgent:
             # Step 1: Pre-flight EXPLAIN check & validation
             explain_err = self.duckdb_tool.explain_query(clean_sql)
             if explain_err:
+                explain_err = strip_ansi_codes(explain_err)
                 LOGGER.warning("Attempt %d SQL failed EXPLAIN: %s (query: %s)", attempt + 1, explain_err, clean_sql)
                 sql_attempts.append({"attempt": attempt + 1, "sql": clean_sql, "error": explain_err})
                 last_error = explain_err
@@ -161,6 +186,9 @@ class ExecutorAgent:
                         LOGGER.warning(explosion_warn)
                         warnings.append(explosion_warn)
 
+                from app.agents.planner import PlannerAgent
+                is_agg = bool(plan.get("is_aggregated")) or PlannerAgent._is_aggregated_sql(clean_sql)
+
                 return {
                     "results": results,
                     "columns": columns,
@@ -168,11 +196,12 @@ class ExecutorAgent:
                     "sql_attempts": sql_attempts,
                     "retry_count": attempt,
                     "error": None,
+                    "is_aggregated": is_agg,
                     "limitations": warnings,
                 }
             except Exception as exc:
-                last_error = str(exc)
-                LOGGER.warning("Attempt %d SQL execution error: %s", attempt + 1, exc)
+                last_error = strip_ansi_codes(str(exc))
+                LOGGER.warning("Attempt %d SQL execution error: %s", attempt + 1, last_error)
                 sql_attempts.append({"attempt": attempt + 1, "sql": clean_sql, "error": last_error})
                 if attempt < MAX_RETRIES:
                     SQL_RETRY_COUNT.inc()
@@ -180,8 +209,9 @@ class ExecutorAgent:
 
         # All retries exhausted: graceful fallback
         SQL_FAILURE_COUNT.inc()
+        last_error = strip_ansi_codes(last_error or "")
         LOGGER.error("All %d SQL attempts failed for question %r: %s", MAX_RETRIES + 1, question, last_error)
-        fallback = self._build_graceful_fallback(question, last_error, sql_attempts)
+        fallback = self._build_graceful_fallback(question, last_error, sql_attempts, plan=plan)
         return {
             "results": [],
             "columns": [],
@@ -287,25 +317,28 @@ class ExecutorAgent:
 
     @staticmethod
     def _extract_sql(text: str) -> str:
-        """Extract pure SQL query from model response."""
+        """Extract pure SQL query from model response with zero surrounding prose."""
         cleaned = text.strip()
         # Find markdown sql code fence
         match = re.search(r"```(?:sql)?\s*(.*?)\s*```", cleaned, re.DOTALL | re.IGNORECASE)
         if match:
-            return match.group(1).strip()
-        # If text contains SELECT or WITH
-        select_match = re.search(r"\b(SELECT|WITH)\b.*", cleaned, re.DOTALL | re.IGNORECASE)
-        if select_match:
-            return select_match.group(0).strip()
+            cleaned = match.group(1).strip()
+        else:
+            select_match = re.search(r"\b(SELECT|WITH)\b.*", cleaned, re.DOTALL | re.IGNORECASE)
+            if select_match:
+                cleaned = select_match.group(0).strip()
+        # Strip trailing prose after a semicolon if present
+        if ";" in cleaned:
+            cleaned = cleaned.split(";", 1)[0].strip()
         return cleaned
 
     @staticmethod
     def _clean_sql_string(sql: str) -> str:
         """Strip markdown code fences and extraneous text."""
         cleaned = re.sub(r"(?is)```(?:sql)?", "", sql).replace("```", "").strip()
-        # Strip trailing semicolon
-        if cleaned.endswith(";"):
-            cleaned = cleaned[:-1].rstrip()
+        # Strip trailing semicolon and any prose after it
+        if ";" in cleaned:
+            cleaned = cleaned.split(";", 1)[0].strip()
         return cleaned
 
     @staticmethod
@@ -318,11 +351,25 @@ class ExecutorAgent:
         question: str,
         last_error: str | None,
         attempts: list[dict[str, Any]],
+        plan: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Produce an informative explanation and helpful alternatives when SQL cannot execute."""
+        clean_error = strip_ansi_codes(last_error or "")
         user_tables = self.duckdb_tool.list_user_tables()
-        all_cols = self.duckdb_tool.get_all_column_names()
-        sample_cols = ", ".join(all_cols[:8])
+        table_cols = self.duckdb_tool.get_table_columns_map()
+        plan_tables = (plan or {}).get("tables") or []
+        from app.agents.planner import PlannerAgent
+        ref_tables = PlannerAgent._resolve_referenced_tables(question, user_tables) or plan_tables
+        scoped_tables = [t for t in ref_tables if t in table_cols] or user_tables
+        if scoped_tables:
+            scoped_cols: list[str] = []
+            for t in scoped_tables:
+                for c in table_cols.get(t, []):
+                    if c not in scoped_cols:
+                        scoped_cols.append(c)
+            sample_cols = ", ".join(scoped_cols[:8])
+        else:
+            sample_cols = ", ".join(self.duckdb_tool.get_all_column_names()[:8])
 
         is_unanswerable = any(
             token in question.lower()
@@ -331,22 +378,22 @@ class ExecutorAgent:
         if is_unanswerable:
             answer = (
                 f"I cannot answer '{question}' because the required metrics or columns do not exist "
-                f"in the dataset. Available tables ({', '.join(user_tables)}) contain: {sample_cols}."
+                f"in the dataset. Available tables ({', '.join(scoped_tables)}) contain: {sample_cols}."
             )
         else:
             answer = (
                 f"I was unable to retrieve data for '{question}'. I tried {len(attempts)} query variations, "
-                f"but encountered database error: '{last_error}'.\n"
+                f"but encountered database error: '{clean_error}'.\n"
                 f"Available columns in the dataset include: {sample_cols}."
             )
 
         return {
             "answer": answer,
             "key_insights": ["The requested data or query could not be resolved against the database schema."],
-            "limitations": [f"Database error: {last_error}" if last_error else "Query execution failed."],
+            "limitations": [f"Database error: {clean_error}" if clean_error else "Query execution failed."],
             "follow_up_questions": [
-                f"Show summary statistics for {user_tables[0]}" if user_tables else "Describe the dataset",
-                f"What are the top 5 records in {user_tables[0]}?" if user_tables else "Show table records",
+                f"Show summary statistics for {scoped_tables[0]}" if scoped_tables else "Describe the dataset",
+                f"What are the top 5 records in {scoped_tables[0]}?" if scoped_tables else "Show table records",
                 "What columns are available in this table?",
             ],
         }

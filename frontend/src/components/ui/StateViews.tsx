@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import { AlertCircle, AlertTriangle, KeyRound, RefreshCw, Trash2, X } from "lucide-react";
 import {
@@ -194,17 +194,26 @@ export function KeySettingsModal({
 }) {
   const [draftApi, setDraftApi] = useState(apiKey);
   const [draftAdmin, setDraftAdmin] = useState(adminKey);
+  const wasOpenRef = useRef(false);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
+  useEffect(() => {
+    if (open && !wasOpenRef.current) {
+      setDraftApi(apiKey);
+      setDraftAdmin(adminKey);
+    }
+    wasOpenRef.current = open;
+  }, [open, apiKey, adminKey]);
 
   useEffect(() => {
     if (!open) return;
-    setDraftApi(apiKey);
-    setDraftAdmin(adminKey);
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+      if (e.key === "Escape") onCloseRef.current();
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [open, apiKey, adminKey, onClose]);
+  }, [open]);
 
   return (
     <AnimatePresence>

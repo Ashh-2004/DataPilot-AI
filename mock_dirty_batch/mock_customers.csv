@@ -1,0 +1,5 @@
+﻿customer_id,name,city,signup_date
+c001,Aarav Nair,Bengaluru,2025-11-10
+c002,Diya Menon,  mumbai ,2025-12-01
+c003,Rohan Verma,,invalid-date
+c004,Sneha Kulkarni,Delhi,2026-01-15

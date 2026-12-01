@@ -69,7 +69,7 @@ function inferChartConfig(
     nonNumericKeys[0] ||
     keys[0];
 
-  let yKeys: string[] = [];
+  let yKeys: string[];
   if (Array.isArray(spec?.y)) {
     yKeys = spec.y.filter((k) => keys.includes(k));
   } else if (typeof spec?.y === "string" && keys.includes(spec.y)) {
@@ -90,12 +90,16 @@ function inferChartConfig(
   }
   if (!xKey || yKeys.length === 0) return null;
 
+  const isScalarKpi =
+    data.length === 1 && keys.length === 1 && numericKeys.length === 1;
+
   return {
     chartType,
     xKey,
     yKeys,
     data: data.slice(0, 100),
     title: spec?.title,
+    isScalarKpi,
   };
 }
 
@@ -134,7 +138,28 @@ export function SmartChart({
     return null;
   }
 
-  const { chartType, xKey, yKeys, data, title } = config;
+  const { chartType, xKey, yKeys, data, title, isScalarKpi } = config;
+
+  if (isScalarKpi) {
+    const metricKey = yKeys[0];
+    const rawVal = data[0]?.[metricKey];
+    const formattedVal =
+      typeof rawVal === "number"
+        ? Number.isInteger(rawVal)
+          ? rawVal.toLocaleString()
+          : rawVal.toLocaleString(undefined, { maximumFractionDigits: 2 })
+        : String(rawVal ?? "—");
+    return (
+      <div className={embedded ? "py-1" : "dp-panel rounded-[10px] p-4"}>
+        <div className="text-[11px] font-medium uppercase tracking-wider text-[#A7B4C4]">
+          {title || metricKey}
+        </div>
+        <div className="mt-1 font-mono text-[26px] font-semibold tabular-nums text-[#F2F6F9]">
+          {formattedVal}
+        </div>
+      </div>
+    );
+  }
 
   const formatTick = (v: unknown) => {
     if (typeof v === "number") {
@@ -143,7 +168,28 @@ export function SmartChart({
       return String(v);
     }
     const s = String(v ?? "");
+    const isoMatch = s.match(/^(\d{4})-(\d{2})(?:-(\d{2}))?(?:[T ].*)?$/);
+    if (isoMatch) {
+      const months = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+        "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+      ];
+      const yr = isoMatch[1];
+      const mo = Number.parseInt(isoMatch[2], 10);
+      if (mo >= 1 && mo <= 12) {
+        return `${months[mo - 1]} ${yr}`;
+      }
+    }
     return s.length > 16 ? `${s.slice(0, 14)}…` : s;
+  };
+
+  const xAxisInterval = data.length <= 15 ? 0 : ("preserveStartEnd" as const);
+  const rotateTicks = data.length > 5;
+  const chartMargin = {
+    top: 8,
+    right: 16,
+    left: 12,
+    bottom: rotateTicks ? 22 : 8,
   };
 
   return (
@@ -196,17 +242,23 @@ export function SmartChart({
               {chartType === "line" ? (
                 <LineChart
                   data={data}
-                  margin={{ top: 8, right: 16, left: 4, bottom: 8 }}
+                  margin={chartMargin}
                 >
                   <CartesianGrid strokeDasharray="3 3" stroke="#F2F6F9" strokeOpacity={0.07} />
                   <XAxis
                     dataKey={xKey}
+                    interval={xAxisInterval}
                     tickFormatter={formatTick}
                     tick={{ fontSize: 11, fill: "#A7B4C4" }}
+                    tickMargin={8}
+                    angle={rotateTicks ? -30 : 0}
+                    textAnchor={rotateTicks ? "end" : "middle"}
+                    height={rotateTicks ? 56 : 30}
                     stroke="#F2F6F9"
                     strokeOpacity={0.14}
                   />
                   <YAxis
+                    width={56}
                     tickFormatter={formatTick}
                     tick={{ fontSize: 11, fill: "#A7B4C4" }}
                     stroke="#F2F6F9"
@@ -237,7 +289,7 @@ export function SmartChart({
               ) : chartType === "area" ? (
                 <AreaChart
                   data={data}
-                  margin={{ top: 8, right: 16, left: 4, bottom: 8 }}
+                  margin={chartMargin}
                 >
                   <defs>
                     {yKeys.map((yk, idx) => {
@@ -261,12 +313,18 @@ export function SmartChart({
                   <CartesianGrid strokeDasharray="3 3" stroke="#F2F6F9" strokeOpacity={0.07} />
                   <XAxis
                     dataKey={xKey}
+                    interval={xAxisInterval}
                     tickFormatter={formatTick}
                     tick={{ fontSize: 11, fill: "#A7B4C4" }}
+                    tickMargin={8}
+                    angle={rotateTicks ? -30 : 0}
+                    textAnchor={rotateTicks ? "end" : "middle"}
+                    height={rotateTicks ? 56 : 30}
                     stroke="#F2F6F9"
                     strokeOpacity={0.14}
                   />
                   <YAxis
+                    width={56}
                     tickFormatter={formatTick}
                     tick={{ fontSize: 11, fill: "#A7B4C4" }}
                     stroke="#F2F6F9"
@@ -346,17 +404,23 @@ export function SmartChart({
               ) : (
                 <BarChart
                   data={data}
-                  margin={{ top: 8, right: 16, left: 4, bottom: 8 }}
+                  margin={chartMargin}
                 >
                   <CartesianGrid strokeDasharray="3 3" stroke="#F2F6F9" strokeOpacity={0.07} />
                   <XAxis
                     dataKey={xKey}
+                    interval={xAxisInterval}
                     tickFormatter={formatTick}
                     tick={{ fontSize: 11, fill: "#A7B4C4" }}
+                    tickMargin={8}
+                    angle={rotateTicks ? -30 : 0}
+                    textAnchor={rotateTicks ? "end" : "middle"}
+                    height={rotateTicks ? 56 : 30}
                     stroke="#F2F6F9"
                     strokeOpacity={0.14}
                   />
                   <YAxis
+                    width={56}
                     tickFormatter={formatTick}
                     tick={{ fontSize: 11, fill: "#A7B4C4" }}
                     stroke="#F2F6F9"

@@ -5,6 +5,7 @@ injected into the LLM prompts so the model knows exactly what data exists.
 """
 
 import logging
+import re
 from datetime import date, datetime
 from typing import Any
 
@@ -16,6 +17,9 @@ LOGGER = logging.getLogger(__name__)
 # Maximum distinct values to enumerate for low-cardinality text columns
 LOW_CARDINALITY_THRESHOLD = 20
 SAMPLE_VALUES_COUNT = 5
+_ISO_DATETIME_RE = re.compile(
+    r"^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?$"
+)
 
 
 def _batch_column_stats(
@@ -113,11 +117,22 @@ def build_schema_profile(database_path: str, table_name: str) -> dict[str, Any]:
             columns.append(profile)
 
         correlations = _compute_numeric_correlations(conn, table_name, columns)
+        duplicate_rows = 0
+        if row_count > 0:
+            try:
+                distinct_rows = conn.execute(
+                    f'SELECT COUNT(*) FROM (SELECT DISTINCT * FROM "{table_name}")'
+                ).fetchone()[0]
+                duplicate_rows = max(0, int(row_count) - int(distinct_rows or 0))
+            except Exception:
+                duplicate_rows = 0
 
     return {
         "table_name": table_name,
         "row_count": row_count,
+        "duplicate_rows": duplicate_rows,
         "columns": columns,
+        "datetime_cols": [c["name"] for c in columns if c.get("is_datetime")],
         "correlations": correlations,
         "primary_key_candidates": [c["name"] for c in columns if c.get("is_primary_key_candidate")],
         "foreign_key_candidates": [c["name"] for c in columns if c.get("is_foreign_key_candidate")],
@@ -202,6 +217,7 @@ def _profile_column(
         "is_primary_key_candidate": False,
         "is_foreign_key_candidate": False,
         "is_kpi_candidate": False,
+        "is_datetime": False,
         "is_constant": False,
     }
     if total_rows == 0:
@@ -239,6 +255,19 @@ def _profile_column(
     upper_type = col_type.upper()
     is_numeric = any(t in upper_type for t in ("INT", "DOUBLE", "FLOAT", "DECIMAL", "NUMERIC", "BIGINT", "SMALLINT", "TINYINT", "HUGEINT"))
     is_date = any(t in upper_type for t in ("DATE", "TIMESTAMP", "TIME"))
+    if not is_date and not is_numeric:
+        try:
+            iso_samples = conn.execute(
+                f'SELECT DISTINCT CAST({quoted} AS VARCHAR) FROM "{table}" WHERE {quoted} IS NOT NULL LIMIT 25'
+            ).fetchall()
+            non_empty = [str(r[0]).strip() for r in iso_samples if r[0] is not None and str(r[0]).strip()]
+            if non_empty:
+                iso_hits = sum(1 for v in non_empty if _ISO_DATETIME_RE.match(v))
+                if iso_hits / len(non_empty) >= 0.5:
+                    is_date = True
+        except Exception:
+            pass
+    profile["is_datetime"] = bool(is_date)
     kpi_keywords = ("amount", "revenue", "price", "sales", "total", "cost", "profit", "salary", "qty", "quantity", "score", "rate", "balance")
     profile["is_kpi_candidate"] = bool(
         is_numeric and not is_key_named and (any(k in col_lower for k in kpi_keywords) or not profile["is_primary_key_candidate"])

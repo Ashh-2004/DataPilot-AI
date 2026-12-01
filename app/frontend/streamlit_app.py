@@ -1431,14 +1431,15 @@ with tab_ml:
                         factors_df = pd.DataFrame(factors)
                         render_safe_table(factors_df)
                         if "feature" in factors_df.columns and "coefficient" in factors_df.columns:
+                            churn_fig = px.bar(
+                                factors_df,
+                                x="feature",
+                                y="coefficient",
+                                color="direction" if "direction" in factors_df.columns else None,
+                                title="Churn Top Risk Factors",
+                            )
                             st.plotly_chart(
-                                px.bar(
-                                    factors_df,
-                                    x="feature",
-                                    y="coefficient",
-                                    color="direction" if "direction" in factors_df.columns else None,
-                                    title="Churn Top Risk Factors",
-                                ),
+                                churn_fig,
                                 use_container_width=True,
                                 key=f"ml_churn_chart_{ml_table}",
                             )
@@ -1472,14 +1473,15 @@ with tab_ml:
                         drv_df = pd.DataFrame(contributors)
                         render_safe_table(drv_df)
                         if "category" in drv_df.columns and "contribution_pct" in drv_df.columns:
+                            rca_fig = px.bar(
+                                drv_df,
+                                x="category",
+                                y="contribution_pct",
+                                color="dimension" if "dimension" in drv_df.columns else None,
+                                title=f"Contribution % for {rca_val_col}",
+                            )
                             st.plotly_chart(
-                                px.bar(
-                                    drv_df,
-                                    x="category",
-                                    y="contribution_pct",
-                                    color="dimension" if "dimension" in drv_df.columns else None,
-                                    title=f"Contribution % for {rca_val_col}",
-                                ),
+                                rca_fig,
                                 use_container_width=True,
                                 key=f"ml_rca_chart_{ml_table}",
                             )

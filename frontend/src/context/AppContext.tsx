@@ -9,7 +9,7 @@ import React, {
 import {
   api,
   ApiError,
-  buildWebSocketUrl,
+  buildAuthenticatedWebSocketUrl,
   getStoredKeys,
   saveStoredKeys,
 } from "../api/client";
@@ -133,7 +133,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }
   }, []);
 
-  const connectWebSocket = useCallback(() => {
+  const connectWebSocket = useCallback(async () => {
     if (reconnectTimerRef.current) {
       window.clearTimeout(reconnectTimerRef.current);
       reconnectTimerRef.current = null;
@@ -145,7 +145,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
     setWsStatus("connecting");
     try {
-      const ws = new WebSocket(buildWebSocketUrl());
+      const wsUrl = await buildAuthenticatedWebSocketUrl();
+      const ws = new WebSocket(wsUrl);
       wsRef.current = ws;
 
       ws.onopen = () => {

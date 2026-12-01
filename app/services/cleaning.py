@@ -34,7 +34,11 @@ class CleaningResult:
 # Public entry-point
 # ---------------------------------------------------------------------------
 
-def clean_dataset(df: pd.DataFrame, source_name: str) -> CleaningResult:
+def clean_dataset(
+    df: pd.DataFrame,
+    source_name: str,
+    options: dict[str, Any] | None = None,
+) -> CleaningResult:
     """Clean a raw DataFrame, apply safety rules, and infer types.
 
     Parameters
@@ -43,19 +47,30 @@ def clean_dataset(df: pd.DataFrame, source_name: str) -> CleaningResult:
         Raw DataFrame as read from the uploaded file.
     source_name : str
         Human-readable name of the source (used in log messages).
+    options : dict, optional
+        Optional cleaning flags: drop_duplicates, drop_negative_values,
+        drop_invalid_dates, drop_missing_critical, normalize_casing, impute_nulls.
 
     Returns
     -------
     CleaningResult
         Contains the cleaned DataFrame, column mapping, report, and warnings.
     """
+    opts = options or {}
+    drop_duplicates = bool(opts.get("drop_duplicates", opts.get("deduplicate_keys", True)))
+    normalize_casing = bool(opts.get("normalize_casing", True))
+    drop_negative_values = bool(opts.get("drop_negative_values", True))
+    drop_invalid_dates = bool(opts.get("drop_invalid_dates", True))
+    drop_missing_critical = bool(opts.get("drop_missing_critical", True))
+    impute_nulls = bool(opts.get("impute_nulls", False))
+    flag_negatives = bool(opts.get("flag_negatives", True))
     warnings: list[str] = []
     audit_trail: list[dict[str, Any]] = []
+    removed_rows_records: list[dict[str, Any]] = []
     original_shape = df.shape
     original_columns = list(df.columns)
     nulls_before = {str(k): int(v) for k, v in df.isnull().sum().to_dict().items()}
     nulls_before_total = int(sum(nulls_before.values()))
-    dupes_before = int(df.duplicated().sum())
 
     # --- Step 1: Attempt databroom cleaning --------------------------------
     databroom_success = False
@@ -83,17 +98,8 @@ def clean_dataset(df: pd.DataFrame, source_name: str) -> CleaningResult:
         })
         LOGGER.info("databroom cleaning succeeded for %s", source_name)
     except Exception as exc:
-        LOGGER.warning("databroom failed for %s (%s); falling back to pandas cleaner", source_name, exc)
-        warnings.append(f"databroom cleaning failed ({exc}); used pandas fallback cleaner.")
+        LOGGER.debug("databroom unavailable/failed for %s (%s); using deterministic pandas cleaner", source_name, exc)
         intermediate_df = df.copy()
-        audit_trail.append({
-            "step": "pandas_fallback_init",
-            "action": "Fallback to pandas cleaner",
-            "rows_before": original_shape[0],
-            "rows_after": len(intermediate_df),
-            "columns_affected": original_shape[1],
-            "detail": str(exc),
-        })
 
     # --- Step 2: Safety check on row dropping ------------------------------
     rows_dropped_so_far = len(df) - len(intermediate_df)
@@ -180,49 +186,123 @@ def clean_dataset(df: pd.DataFrame, source_name: str) -> CleaningResult:
                 LOGGER.info("Dropped sparse column %s for %s (populated %.1f%%)", orig_col, source_name, pop_rate * 100)
 
     # --- Step 5: Post-clean row & whitespace hygiene -----------------------
-    # Strip whitespace from text columns; convert whitespace-only strings to NaN for empty-row detection
+    # Strip whitespace from text columns; convert whitespace-only / null-like strings to None
+    _NULL_TOKENS = {"", "na", "n/a", "null", "none", "nan"}
     text_cols_stripped = list(cleaned_df.select_dtypes(include=["object", "string"]).columns)
+    ws_cells_changed = 0
+    ws_cols_changed: list[str] = []
     for col in text_cols_stripped:
-        cleaned_df[col] = cleaned_df[col].map(
-            lambda x: (x.strip() or None) if isinstance(x, str) else x
-        )
-    if text_cols_stripped:
+        col_changed = 0
+        new_vals = []
+        for x in cleaned_df[col]:
+            if isinstance(x, str):
+                stripped = x.strip()
+                cleaned_val = None if stripped.lower() in _NULL_TOKENS else stripped
+                if cleaned_val != x:
+                    col_changed += 1
+                new_vals.append(cleaned_val)
+            else:
+                new_vals.append(x)
+        if col_changed > 0:
+            cleaned_df[col] = new_vals
+            ws_cells_changed += col_changed
+            ws_cols_changed.append(col)
+    if ws_cells_changed > 0:
         audit_trail.append({
             "step": "whitespace_trim",
-            "action": "Trimmed leading/trailing whitespace from text columns",
+            "action": f"Trimmed whitespace & normalized null tokens in {ws_cells_changed} cell(s)",
             "rows_before": len(cleaned_df),
             "rows_after": len(cleaned_df),
-            "columns_affected": len(text_cols_stripped),
-            "detail": ", ".join(text_cols_stripped[:10]),
+            "columns_affected": len(ws_cols_changed),
+            "cells_modified": ws_cells_changed,
+            "detail": ", ".join(ws_cols_changed[:10]),
         })
+
+    # Normalize casing only for known categorical dimensions; names and free text retain their case.
+    casing_cells_changed = 0
+    casing_cols_changed: list[str] = []
+    categorical_columns = {"region", "payment_method", "status", "city", "category"}
+    if normalize_casing:
+        for col in list(cleaned_df.select_dtypes(include=["object", "string"]).columns):
+            if str(col).lower() not in categorical_columns:
+                continue
+            non_null = [v for v in cleaned_df[col] if isinstance(v, str) and v]
+            if not non_null:
+                continue
+            col_changed = 0
+            new_vals = []
+            for x in cleaned_df[col]:
+                if isinstance(x, str):
+                    normalized = x.lower()
+                    if normalized != x:
+                        col_changed += 1
+                    new_vals.append(normalized)
+                else:
+                    new_vals.append(x)
+            if col_changed > 0:
+                cleaned_df[col] = new_vals
+                casing_cells_changed += col_changed
+                casing_cols_changed.append(col)
+        if casing_cells_changed > 0:
+            audit_trail.append({
+                "step": "categorical_casing_normalization",
+                "action": f"Normalized casing to lowercase in {casing_cells_changed} cell(s)",
+                "rows_before": len(cleaned_df),
+                "rows_after": len(cleaned_df),
+                "columns_affected": len(casing_cols_changed),
+                "cells_modified": casing_cells_changed,
+                "detail": ", ".join(casing_cols_changed[:10]),
+            })
+
+    def _record_removed(
+        mask: pd.Series,
+        reason: str | list[str],
+        step_name: str,
+        action_label: str,
+    ) -> None:
+        nonlocal cleaned_df
+        if not mask.any():
+            return
+        pre_n = len(cleaned_df)
+        dropped_slice = cleaned_df.loc[mask].copy()
+        dropped_obj = dropped_slice.astype(object).where(pd.notna(dropped_slice), None)
+        row_positions = [i for i, selected in enumerate(mask.to_numpy(dtype=bool)) if selected]
+        for row_dict, position in zip(dropped_obj.to_dict(orient="records"), row_positions):
+            if len(removed_rows_records) >= 20:
+                break
+            clean_row: dict[str, Any] = {}
+            for rk, rv in row_dict.items():
+                if hasattr(rv, "isoformat") and callable(getattr(rv, "isoformat")):
+                    clean_row[str(rk)] = rv.isoformat()
+                elif hasattr(rv, "item") and callable(getattr(rv, "item")):
+                    try:
+                        clean_row[str(rk)] = rv.item()
+                    except Exception:
+                        clean_row[str(rk)] = rv
+                else:
+                    clean_row[str(rk)] = rv
+            clean_row["removal_reason"] = reason[position] if isinstance(reason, list) else reason
+            removed_rows_records.append(clean_row)
+
+        cleaned_df = cleaned_df.loc[~mask].reset_index(drop=True)
+        n_dropped = pre_n - len(cleaned_df)
+        if n_dropped > 0:
+            audit_trail.append({
+                "step": step_name,
+                "action": action_label,
+                "rows_before": pre_n,
+                "rows_after": len(cleaned_df),
+                "columns_affected": 0,
+                "detail": f"Removed {n_dropped} row(s): {reason}",
+            })
 
     # Drop completely empty rows (all null or whitespace)
-    pre_empty_rows = len(cleaned_df)
-    cleaned_df = cleaned_df.dropna(how="all").reset_index(drop=True)
-    empty_rows_removed = pre_empty_rows - len(cleaned_df)
-    if empty_rows_removed > 0:
-        audit_trail.append({
-            "step": "drop_empty_rows",
-            "action": "Removed completely empty rows",
-            "rows_before": pre_empty_rows,
-            "rows_after": len(cleaned_df),
-            "columns_affected": 0,
-            "detail": f"Removed {empty_rows_removed} empty row(s)",
-        })
+    empty_mask = cleaned_df.isna().all(axis=1)
+    empty_rows_removed = int(empty_mask.sum())
+    _record_removed(empty_mask, "Completely empty row", "drop_empty_rows", "Removed completely empty rows")
 
-    # Drop exact duplicate rows
-    dupes_pre_dedupe = len(cleaned_df)
-    cleaned_df = cleaned_df.drop_duplicates().reset_index(drop=True)
-    duplicates_removed = dupes_pre_dedupe - len(cleaned_df)
-    if duplicates_removed > 0:
-        audit_trail.append({
-            "step": "drop_duplicates",
-            "action": "Removed exact duplicate rows",
-            "rows_before": dupes_pre_dedupe,
-            "rows_after": len(cleaned_df),
-            "columns_affected": 0,
-            "detail": f"Removed {duplicates_removed} duplicate row(s)",
-        })
+    # Defer duplicate removal until domain validation has discarded invalid rows.
+    duplicates_removed = 0
 
     # Drop completely empty columns
     empty_cols_dropped = []
@@ -251,6 +331,202 @@ def clean_dataset(df: pd.DataFrame, source_name: str) -> CleaningResult:
             "columns_affected": len(type_conversions),
             "detail": "; ".join(f"{tc['column']}: {tc['from_type']} -> {tc['to_type']}" for tc in type_conversions[:10]),
         })
+
+    # --- Step 6a: Parse date-like fields and remove invalid/future rows ------
+    date_col_keywords = ("date", "time", "timestamp", "created_at", "updated_at")
+    date_columns = [
+        col for col in cleaned_df.columns
+        if pd.api.types.is_datetime64_any_dtype(cleaned_df[col])
+        or any(k in str(col).lower() for k in date_col_keywords)
+    ]
+    date_columns_parsed: list[str] = []
+    for col in date_columns:
+        if not pd.api.types.is_datetime64_any_dtype(cleaned_df[col]):
+            date_columns_parsed.append(str(col))
+        parsed_dt = pd.to_datetime(cleaned_df[col], errors="coerce", format="mixed", utc=True)
+        if drop_invalid_dates and len(cleaned_df) > 0:
+            invalid_mask = parsed_dt.isna() | (parsed_dt > pd.Timestamp.now(tz="UTC"))
+            if invalid_mask.any():
+                _record_removed(
+                    invalid_mask,
+                    f"Future/invalid {col}",
+                    "drop_invalid_dates",
+                    f"Removed rows with invalid or future '{col}'",
+                )
+        cleaned_df[col] = pd.to_datetime(
+            cleaned_df[col], errors="coerce", format="mixed", utc=True
+        )
+    if date_columns_parsed:
+        audit_trail.append({
+            "step": "date_parsing",
+            "action": "Parsed date and timestamp columns",
+            "rows_before": len(cleaned_df),
+            "rows_after": len(cleaned_df),
+            "columns_affected": len(date_columns_parsed),
+            "detail": ", ".join(date_columns_parsed[:10]),
+        })
+
+    # --- Step 6b: Coerce business metrics and enforce non-negative values ---
+    _NON_NEGATIVE_KEYWORDS = (
+        "quantity", "qty", "unit_price", "price", "unit_cost", "cost",
+        "revenue", "amount", "total", "stock", "discount",
+    )
+    metric_columns = [
+        col for col in cleaned_df.columns
+        if any(k in str(col).lower() for k in _NON_NEGATIVE_KEYWORDS)
+    ]
+    numeric_columns_coerced: list[str] = []
+    for col in metric_columns:
+        source_values = cleaned_df[col]
+        if not pd.api.types.is_numeric_dtype(source_values):
+            numeric_columns_coerced.append(str(col))
+        if pd.api.types.is_object_dtype(source_values) or pd.api.types.is_string_dtype(source_values):
+            source_values = (
+                source_values.astype("string")
+                .str.replace(r"[$€£₹¥,\s]", "", regex=True)
+            )
+        cleaned_df[col] = pd.to_numeric(source_values, errors="coerce")
+    if numeric_columns_coerced:
+        audit_trail.append({
+            "step": "business_metric_coercion",
+            "action": "Coerced business metric columns to numeric values",
+            "rows_before": len(cleaned_df),
+            "rows_after": len(cleaned_df),
+            "columns_affected": len(numeric_columns_coerced),
+            "detail": ", ".join(numeric_columns_coerced[:10]),
+        })
+
+    if drop_negative_values and len(cleaned_df) > 0 and metric_columns:
+        negative_columns_by_row: list[list[str]] = [[] for _ in range(len(cleaned_df))]
+        for col in metric_columns:
+            negative_mask = cleaned_df[col].notna() & (cleaned_df[col] < 0)
+            for position in range(len(cleaned_df)):
+                if bool(negative_mask.iloc[position]):
+                    negative_columns_by_row[position].append(str(col))
+        negative_mask = pd.Series(
+            [bool(columns) for columns in negative_columns_by_row],
+            index=cleaned_df.index,
+        )
+        if negative_mask.any():
+            negative_reasons = [
+                f"Negative {'/'.join(columns)}" if columns else ""
+                for columns in negative_columns_by_row
+            ]
+            _record_removed(
+                negative_mask,
+                negative_reasons,
+                "drop_negative_values",
+                "Removed rows with negative business values",
+            )
+
+    # --- Step 6c: Missing critical values removal --------------------------
+    if drop_missing_critical and len(cleaned_df) > 0:
+        id_columns = [
+            c for c in cleaned_df.columns
+            if str(c).lower() == "id"
+            or str(c).lower().endswith("_id")
+        ]
+        critical_cols = id_columns + metric_columns
+        if critical_cols:
+            missing_values = cleaned_df[critical_cols].isna()
+            missing_mask = missing_values.any(axis=1)
+            if missing_mask.any():
+                missing_reasons: list[str] = []
+                for row_position in range(len(cleaned_df)):
+                    missing = [
+                        str(col)
+                        for col in critical_cols
+                        if bool(missing_values.iloc[row_position][col])
+                    ]
+                    missing_ids = [col for col in missing if col in id_columns]
+                    reason_columns = missing_ids or [col for col in missing if col in metric_columns]
+                    missing_reasons.append(f"Missing {'/'.join(reason_columns)}" if reason_columns else "")
+                _record_removed(
+                    missing_mask,
+                    missing_reasons,
+                    "drop_missing_critical",
+                    f"Removed rows with missing critical values ({', '.join(critical_cols[:5])})",
+                )
+
+    # Remove duplicates after validation so the first remaining occurrence is valid.
+    if drop_duplicates and len(cleaned_df) > 1:
+        id_columns = [
+            col for col in cleaned_df.columns
+            if str(col).lower() == "id" or str(col).lower().endswith("_id")
+        ]
+        entity_tokens = set()
+        for token in _clean_column_identifier(source_name).split("_"):
+            entity_tokens.add(token)
+            if token.endswith("s") and len(token) > 3:
+                entity_tokens.add(token[:-1])
+        preferred_keys = [
+            col for col in id_columns
+            if str(col).lower() == "id"
+            or str(col).lower().removesuffix("_id") in entity_tokens
+        ]
+        pk_col = preferred_keys[0] if preferred_keys else None
+        if pk_col is None:
+            eligible_keys = [
+                (float(cleaned_df[col].dropna().nunique() / max(1, cleaned_df[col].notna().sum())), col)
+                for col in id_columns
+                if cleaned_df[col].notna().sum() > 0
+                and cleaned_df[col].dropna().nunique() / cleaned_df[col].notna().sum() >= 0.5
+            ]
+            if eligible_keys:
+                pk_col = max(eligible_keys, key=lambda item: item[0])[1]
+        if pk_col is not None:
+            pk_dup_mask = cleaned_df[pk_col].notna() & cleaned_df.duplicated(subset=[pk_col], keep="first")
+            duplicates_removed += int(pk_dup_mask.sum())
+            _record_removed(
+                pk_dup_mask,
+                f"Duplicate {pk_col}",
+                "deduplicate_primary_key",
+                f"Deduplicated primary key '{pk_col}'",
+            )
+
+        exact_dup_mask = cleaned_df.duplicated(keep="first")
+        duplicates_removed += int(exact_dup_mask.sum())
+        _record_removed(
+            exact_dup_mask,
+            "Exact duplicate row",
+            "drop_duplicates",
+            "Removed exact duplicate rows",
+        )
+
+    # --- Step 6d: Missing value imputation (when enabled) & negative flagging
+    imputed_cells = 0
+    imputed_cols: list[str] = []
+    if impute_nulls and len(cleaned_df) > 0:
+        for col in cleaned_df.columns:
+            if pd.api.types.is_numeric_dtype(cleaned_df[col]) and not pd.api.types.is_bool_dtype(cleaned_df[col]):
+                null_cnt = int(cleaned_df[col].isna().sum())
+                if 0 < null_cnt < len(cleaned_df):
+                    med = cleaned_df[col].median()
+                    if pd.notna(med):
+                        cleaned_df[col] = cleaned_df[col].fillna(med)
+                        imputed_cells += null_cnt
+                        imputed_cols.append(col)
+        if imputed_cells > 0:
+            audit_trail.append({
+                "step": "missing_value_imputation",
+                "action": f"Imputed {imputed_cells} missing numeric value(s) with column median",
+                "rows_before": len(cleaned_df),
+                "rows_after": len(cleaned_df),
+                "columns_affected": len(imputed_cols),
+                "cells_modified": imputed_cells,
+                "detail": ", ".join(imputed_cols[:10]),
+            })
+
+    if flag_negatives and len(cleaned_df) > 0:
+        neg_summary: list[str] = []
+        for col in cleaned_df.columns:
+            if any(k in str(col).lower() for k in FINANCIAL_QTY_KEYWORDS):
+                if pd.api.types.is_numeric_dtype(cleaned_df[col]) and not pd.api.types.is_bool_dtype(cleaned_df[col]):
+                    neg_cnt = int((cleaned_df[col] < 0).sum())
+                    if neg_cnt > 0:
+                        neg_summary.append(f"{col} ({neg_cnt})")
+        if neg_summary:
+            warnings.append(f"Negative values detected in: {', '.join(neg_summary)}.")
 
     # --- Step 7: Metrics & Report ------------------------------------------
     nulls_after = {str(k): int(v) for k, v in cleaned_df.isnull().sum().to_dict().items()}
@@ -281,7 +557,7 @@ def clean_dataset(df: pd.DataFrame, source_name: str) -> CleaningResult:
         "rows_removed": max(0, original_shape[0] - len(cleaned_df)),
         "columns_before": original_shape[1],
         "columns_after": len(cleaned_df.columns),
-        "duplicates_removed": max(duplicates_removed, dupes_before),
+        "duplicates_removed": duplicates_removed,
         "empty_rows_removed": empty_rows_removed,
         "empty_columns_dropped": empty_cols_dropped,
         "nulls_per_column_before": nulls_before,
@@ -292,6 +568,7 @@ def clean_dataset(df: pd.DataFrame, source_name: str) -> CleaningResult:
         "type_conversions": type_conversions,
         "operations": _describe_operations(databroom_success, warnings),
         "audit_trail": audit_trail,
+        "removed_rows": removed_rows_records,
         "raw_score": raw_score,
         "clean_score": clean_score,
         "score_delta": clean_score - raw_score,
@@ -306,7 +583,7 @@ def clean_dataset(df: pd.DataFrame, source_name: str) -> CleaningResult:
             "columns_before": original_shape[1],
             "columns_after": len(cleaned_df.columns),
             "columns_dropped": max(0, original_shape[1] - len(cleaned_df.columns)),
-            "duplicates_removed": max(duplicates_removed, dupes_before),
+            "duplicates_removed": duplicates_removed,
             "nulls_before": nulls_before_total,
             "nulls_after": nulls_after_total,
             "raw_score": raw_score,
@@ -647,4 +924,78 @@ class DataCleaner:
         """Clean raw DataFrame and return cleaned DataFrame."""
         result = clean_dataset(df, source_name)
         return result.cleaned_df
+
+
+def preview_clean_dataset(
+    df: pd.DataFrame,
+    source_name: str,
+    preview_rows: int = 5,
+    options: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Run dataset cleaning in dry-run/preview mode without mutating the source table.
+
+    Returns proposed transformation steps, summary counts, and before/after row previews.
+    """
+    merged_opts = {
+        "drop_duplicates": True,
+        "normalize_casing": True,
+        "drop_negative_values": True,
+        "drop_invalid_dates": True,
+        "drop_missing_critical": True,
+        "impute_nulls": False,
+        "flag_negatives": True,
+        **(options or {}),
+    }
+    result = clean_dataset(df.copy(), source_name, options=merged_opts)
+    before_df = df.head(preview_rows).astype(object).where(pd.notna(df.head(preview_rows)), None)
+    after_df = result.cleaned_df.head(preview_rows).astype(object).where(pd.notna(result.cleaned_df.head(preview_rows)), None)
+
+    def _serialize_rows(frame: pd.DataFrame) -> list[dict[str, Any]]:
+        rows = frame.to_dict(orient="records")
+        for row in rows:
+            for k, v in row.items():
+                if hasattr(v, "isoformat") and callable(getattr(v, "isoformat")):
+                    row[k] = v.isoformat()
+                elif hasattr(v, "item") and callable(getattr(v, "item")):
+                    try:
+                        row[k] = v.item()
+                    except Exception:
+                        pass
+        return rows
+
+    before_serialized = _serialize_rows(before_df)
+    after_serialized = _serialize_rows(after_df)
+    cells_changed = sum(
+        int(step.get("cells_modified", 0))
+        for step in result.report.get("audit_trail", [])
+    )
+    has_changes = (
+        len(df) != len(result.cleaned_df)
+        or list(df.columns) != list(result.cleaned_df.columns)
+        or cells_changed > 0
+        or before_serialized != after_serialized
+        or len(result.report.get("audit_trail", [])) > 0
+    )
+
+    return {
+        "dry_run": True,
+        "table_name": source_name,
+        "drop_duplicates": bool(merged_opts["drop_duplicates"]),
+        "drop_negative_values": bool(merged_opts["drop_negative_values"]),
+        "drop_invalid_dates": bool(merged_opts["drop_invalid_dates"]),
+        "drop_missing_critical": bool(merged_opts["drop_missing_critical"]),
+        "rows_before": int(len(df)),
+        "rows_after": int(len(result.cleaned_df)),
+        "columns_before": [str(c) for c in df.columns],
+        "columns_after": [str(c) for c in result.cleaned_df.columns],
+        "column_mapping": result.column_mapping,
+        "transformations": result.report.get("audit_trail", []),
+        "removed_rows": result.report.get("removed_rows", []),
+        "cells_changed": cells_changed,
+        "has_changes": has_changes,
+        "report": result.report,
+        "warnings": result.warnings,
+        "before_preview": before_serialized,
+        "after_preview": after_serialized,
+    }
 

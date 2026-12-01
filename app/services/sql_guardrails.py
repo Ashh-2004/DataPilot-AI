@@ -58,6 +58,16 @@ _FORBIDDEN_SCHEMAS = {
 }
 
 
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+
+def strip_ansi_codes(text: str) -> str:
+    """Remove ANSI escape sequences from SQL parser and DuckDB error strings."""
+    if not text:
+        return ""
+    return _ANSI_ESCAPE_RE.sub("", str(text))
+
+
 class SQLValidationError(ValueError):
     """Raised when a SQL statement violates guardrails."""
 
@@ -85,7 +95,7 @@ def validate_sql(sql: str, table_columns: dict[str, list[str]] | None = None) ->
     try:
         statements = sqlglot.parse(sql, read="duckdb")
     except ParseError as exc:
-        raise SQLValidationError(f"SQL parse error: {exc}") from exc
+        raise SQLValidationError(f"SQL parse error: {strip_ansi_codes(str(exc))}") from exc
 
     if not statements:
         raise SQLValidationError("No SQL statements found.")
@@ -226,12 +236,12 @@ def _validate_ambiguous_columns(statement: exp.Expression, table_columns: dict[s
 
 
 def explain_sql(sql: str, connection: Any) -> str | None:
-    """Run EXPLAIN on a SQL statement and return the error message, or None on success."""
+    """Run EXPLAIN on a SQL statement and return the sanitized error message, or None on success."""
     try:
         connection.execute(f"EXPLAIN {sql}")
         return None
     except Exception as exc:
-        return str(exc)
+        return strip_ansi_codes(str(exc))
 
 
 # ---------------------------------------------------------------------------

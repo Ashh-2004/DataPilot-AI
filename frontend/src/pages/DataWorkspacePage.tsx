@@ -9,22 +9,20 @@ import {
   GitBranch,
   KeyRound,
   Link2,
-  MessageSquare,
   Plus,
   RefreshCw,
   Search,
+  Sparkles,
   Trash2,
   Upload,
   X,
 } from "lucide-react";
 import { api, ApiError } from "../api/client";
 import { useApp } from "../context/AppContext";
-import {
-  expandCollapseVariants,
-  springNav,
-  transitionFast,
-} from "../lib/motion";
+import { transitionFast } from "../lib/motion";
 import type {
+  CleanOptions,
+  CleanPreviewResponse,
   DatasetReport,
   DatasetVersion,
   JobStatusResponse,
@@ -65,6 +63,7 @@ export function DataWorkspacePage() {
   const [sortBy, setSortBy] = useState<"name" | "rows" | "quality">("name");
   const [activeTab, setActiveTab] = useState<DetailTab>("schema");
 
+  // Upload state
   const [uploadPanelOpen, setUploadPanelOpen] = useState(false);
   const [dragActive, setDragActive] = useState(false);
   const [selectedFiles, setSelectedFiles] = useState<File[]>([]);
@@ -78,20 +77,24 @@ export function DataWorkspacePage() {
   const [activeJob, setActiveJob] = useState<JobStatusResponse | null>(null);
   const [jobMessage, setJobMessage] = useState<string | null>(null);
 
+  // Selected dataset details
   const [report, setReport] = useState<DatasetReport | null>(null);
   const [reportLoading, setReportLoading] = useState(false);
   const [reportError, setReportError] = useState<string | null>(null);
   const [colFilter, setColFilter] = useState("");
 
+  // Relationships
   const [relationships, setRelationships] = useState<TableRelationship[]>([]);
   const [relLoading, setRelLoading] = useState(false);
 
+  // Versions
   const [versions, setVersions] = useState<DatasetVersion[]>([]);
   const [fromVer, setFromVer] = useState<number | "">("");
   const [toVer, setToVer] = useState<number | "">("");
   const [comparison, setComparison] = useState<VersionComparison | null>(null);
   const [comparing, setComparing] = useState(false);
 
+  // Append records
   const [appendJson, setAppendJson] = useState(
     '[\n  { "example_col": "value" }\n]'
   );
@@ -102,6 +105,21 @@ export function DataWorkspacePage() {
   const [deleteTarget, setDeleteTarget] = useState<string | null>(null);
   const [deletingDataset, setDeletingDataset] = useState(false);
   const [deleteError, setDeleteError] = useState<string | null>(null);
+
+  // Dataset cleaning preview & apply state
+  const [cleanModalOpen, setCleanModalOpen] = useState(false);
+  const [cleanPreview, setCleanPreview] = useState<CleanPreviewResponse | null>(null);
+  const [cleanPreviewLoading, setCleanPreviewLoading] = useState(false);
+  const [cleanApplying, setCleanApplying] = useState(false);
+  const [cleanError, setCleanError] = useState<string | null>(null);
+  const [cleanPreviewTab, setCleanPreviewTab] = useState<"after" | "before" | "removed">("after");
+  const [cleanToast, setCleanToast] = useState<string | null>(null);
+  const [cleanOptions, setCleanOptions] = useState<CleanOptions>({
+    drop_duplicates: true,
+    drop_negative_values: true,
+    drop_invalid_dates: true,
+    drop_missing_critical: true,
+  });
 
   const loadDatasetDetails = useCallback(async (name: string) => {
     if (!name) {
@@ -208,8 +226,8 @@ export function DataWorkspacePage() {
         err instanceof ApiError
           ? err.detail
           : err instanceof Error
-          ? err.message
-          : "Upload preview failed."
+            ? err.message
+            : "Upload preview failed."
       );
     } finally {
       setUploading(false);
@@ -232,8 +250,8 @@ export function DataWorkspacePage() {
         err instanceof ApiError
           ? err.detail
           : err instanceof Error
-          ? err.message
-          : "Upload failed."
+            ? err.message
+            : "Upload failed."
       );
     } finally {
       setUploading(false);
@@ -252,8 +270,8 @@ export function DataWorkspacePage() {
         err instanceof ApiError
           ? err.detail
           : err instanceof Error
-          ? err.message
-          : "Failed to approve upload."
+            ? err.message
+            : "Failed to approve upload."
       );
     } finally {
       setUploading(false);
@@ -325,8 +343,8 @@ export function DataWorkspacePage() {
         err instanceof ApiError
           ? err.detail
           : err instanceof Error
-          ? err.message
-          : "Append failed."
+            ? err.message
+            : "Append failed."
       );
     } finally {
       setAppending(false);
@@ -357,6 +375,75 @@ export function DataWorkspacePage() {
       );
     } finally {
       setDeletingDataset(false);
+    }
+  };
+
+  const fetchCleanPreview = async (name: string, opts: CleanOptions) => {
+    setCleanPreviewLoading(true);
+    setCleanError(null);
+    try {
+      const res = await api.previewCleanDataset(name, opts);
+      setCleanPreview(res);
+    } catch (err) {
+      setCleanError(
+        err instanceof ApiError
+          ? err.detail
+          : "Failed to generate cleaning preview."
+      );
+    } finally {
+      setCleanPreviewLoading(false);
+    }
+  };
+
+  const handleOpenCleanPreview = async () => {
+    if (!selectedDataset) return;
+    const defaultOpts: CleanOptions = {
+      drop_duplicates: true,
+      drop_negative_values: true,
+      drop_invalid_dates: true,
+      drop_missing_critical: true,
+    };
+    setCleanOptions(defaultOpts);
+    setCleanModalOpen(true);
+    setCleanPreview(null);
+    setCleanPreviewTab("after");
+    await fetchCleanPreview(selectedDataset, defaultOpts);
+  };
+
+  const handleToggleCleanOption = async (key: keyof CleanOptions) => {
+    if (!selectedDataset) return;
+    const nextOpts: CleanOptions = {
+      ...cleanOptions,
+      [key]: !cleanOptions[key],
+    };
+    setCleanOptions(nextOpts);
+    await fetchCleanPreview(selectedDataset, nextOpts);
+  };
+
+  const handleApplyCleaning = async () => {
+    if (!selectedDataset) return;
+    setCleanApplying(true);
+    setCleanError(null);
+    try {
+      const res = await api.applyCleanDataset(selectedDataset, cleanOptions);
+      setCleanModalOpen(false);
+      setCleanPreview(null);
+      await Promise.all([
+        refreshDatasets(),
+        loadDatasetDetails(selectedDataset),
+      ]);
+      setCleanToast(
+        `Cleaned '${res.table_name}' (v${res.version}): ${res.rows_before.toLocaleString()} → ${res.rows_after.toLocaleString()} rows · Quality ${Math.round(res.clean_score)}%`
+      );
+      window.setTimeout(() => setCleanToast(null), 6000);
+    } catch (err) {
+      setCleanError(
+        err instanceof ApiError
+          ? err.detail
+          : "Failed to apply dataset cleaning."
+      );
+    } finally {
+      setCleanApplying(false);
     }
   };
 
@@ -396,19 +483,19 @@ export function DataWorkspacePage() {
   }, [report, colFilter]);
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-5">
       <PageHeader
         title="Data Workspace"
-        subtitle="Ingest datasets, inspect profiled schemas, manage cross-table relationships, and compare versions"
+        subtitle="Ingest datasets, inspect profiled schemas, manage cross-table relationships, and compare versions."
         actions={
           <>
             <button
               type="button"
               onClick={() => setUploadPanelOpen((v) => !v)}
-              className="inline-flex h-9 items-center gap-2 rounded-[7px] bg-[#D4A359] px-3.5 text-[12px] font-semibold text-[#0D0E11] transition-colors hover:bg-[#D4A359]/90"
+              className="inline-flex h-9 items-center gap-2 rounded-[8px] bg-[#438BEF] px-3.5 text-[13px] font-semibold text-white hover:bg-[#438BEF]/90"
             >
-              <Upload className="h-3.5 w-3.5" strokeWidth={1.5} />
-              {uploadPanelOpen ? "Hide upload" : "Upload dataset"}
+              <Upload className="h-4 w-4" />
+              {uploadPanelOpen ? "Hide Upload" : "Upload Dataset"}
             </button>
             {selectedDataset && (
               <button
@@ -419,9 +506,9 @@ export function DataWorkspacePage() {
                     selectedDataset
                   )
                 }
-                className="inline-flex h-9 items-center gap-2 rounded-[7px] border border-[#F4F1EA]/12 bg-[#14161A] px-3.5 text-[12px] font-medium text-[#F4F1EA] transition-colors hover:bg-[#1C1F25]"
+                className="inline-flex h-9 items-center gap-2 rounded-[8px] border border-[#F2F6F9]/12 bg-[#151A21] px-3.5 text-[13px] font-medium text-[#F2F6F9] hover:border-[#438BEF]/40 hover:bg-[#1B222C]"
               >
-                <MessageSquare className="h-3.5 w-3.5 text-[#B5B0A6]" strokeWidth={1.5} />
+                <Sparkles className="h-4 w-4 text-[#438BEF]" />
                 Ask Data
               </button>
             )}
@@ -430,235 +517,225 @@ export function DataWorkspacePage() {
       />
 
       {/* Upload & Preview Workflow */}
-      <AnimatePresence initial={false}>
-        {uploadPanelOpen && (
-          <motion.section
-            variants={expandCollapseVariants}
-            initial="initial"
-            animate="animate"
-            exit="exit"
-            className="dp-panel overflow-hidden rounded-[10px]"
-          >
-            <div className="p-5">
-              <div className="mb-3 flex items-center justify-between">
-                <div>
-                  <h2 className="font-display text-[15px] font-semibold text-[#F4F1EA]">
-                    Dataset ingestion and cleansing
-                  </h2>
-                  <p className="text-[12px] text-[#B5B0A6]">
-                    Supports CSV, Excel (.xlsx/.xls), JSON, and Parquet. Preview cleaning diffs before committing or ingest directly.
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setUploadPanelOpen(false)}
-                  className="rounded-[6px] p-1 text-[#7C7870] transition-colors hover:text-[#F4F1EA]"
-                >
-                  <X className="h-4 w-4" strokeWidth={1.5} />
-                </button>
+      {uploadPanelOpen && (
+        <section className="dp-panel rounded-[12px] p-5">
+          <div className="mb-3 flex items-center justify-between">
+            <div>
+              <h2 className="font-display text-[15px] font-semibold text-[#F2F6F9]">
+                Dataset Ingestion &amp; Cleansing
+              </h2>
+              <p className="text-[12px] text-[#9FB0C3]">
+                Supports CSV, Excel (.xlsx/.xls), JSON, and Parquet. Preview cleaning diffs before committing or ingest directly.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setUploadPanelOpen(false)}
+              className="rounded p-1 text-[#6B7D92] hover:text-[#F2F6F9]"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+
+          {uploadError && (
+            <div className="mb-3">
+              <ErrorBanner
+                message={uploadError}
+                onDismiss={() => setUploadError(null)}
+              />
+            </div>
+          )}
+
+          {jobMessage && (
+            <div className="mb-3 flex items-center justify-between rounded-[8px] border border-[#34D399]/30 bg-[#34D399]/10 px-3.5 py-2.5 text-[13px] text-[#34D399]">
+              <span>{jobMessage}</span>
+              <button
+                type="button"
+                onClick={() => setJobMessage(null)}
+                className="text-[#34D399]/75 hover:text-[#34D399]"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          )}
+
+          {!previewData ? (
+            <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
+              <div
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  setDragActive(true);
+                }}
+                onDragLeave={() => setDragActive(false)}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  setDragActive(false);
+                  const files = Array.from(e.dataTransfer.files);
+                  if (files.length > 0) setSelectedFiles(files);
+                }}
+                className={`flex flex-col items-center justify-center rounded-[10px] border-2 border-dashed px-6 py-8 text-center transition-colors lg:col-span-7 ${dragActive
+                  ? "border-[#438BEF] bg-[#438BEF]/10"
+                  : "border-[#F2F6F9]/14 bg-[#0E1319]"
+                  }`}
+              >
+                <FileSpreadsheet className="h-8 w-8 text-[#438BEF]" />
+                <p className="mt-2.5 text-[13px] font-medium text-[#F2F6F9]">
+                  Drag and drop dataset files here, or browse
+                </p>
+                <p className="mt-1 text-[11px] text-[#6B7D92]">
+                  CSV, XLSX, XLS, JSON, or Parquet
+                </p>
+                <label className="mt-4 inline-flex cursor-pointer items-center gap-2 rounded-[6px] border border-[#F2F6F9]/14 bg-[#151A21] px-3.5 py-1.5 text-[12px] font-medium text-[#F2F6F9] hover:border-[#438BEF]/40">
+                  <Upload className="h-3.5 w-3.5 text-[#438BEF]" />
+                  Choose file(s)
+                  <input
+                    type="file"
+                    multiple
+                    accept=".csv,.xlsx,.xls,.json,.parquet"
+                    className="hidden"
+                    onChange={(e) => {
+                      const files = Array.from(e.target.files || []);
+                      setSelectedFiles(files);
+                    }}
+                  />
+                </label>
+
+                {selectedFiles.length > 0 && (
+                  <div className="mt-3 flex flex-wrap justify-center gap-1.5">
+                    {selectedFiles.map((f) => (
+                      <span
+                        key={f.name}
+                        className="rounded-full border border-[#438BEF]/30 bg-[#438BEF]/12 px-2.5 py-0.5 font-mono text-[11px] text-[#60A5FA]"
+                      >
+                        {f.name} ({formatBytes(f.size)})
+                      </span>
+                    ))}
+                  </div>
+                )}
               </div>
 
-              {uploadError && (
-                <div className="mb-3">
-                  <ErrorBanner
-                    message={uploadError}
-                    onDismiss={() => setUploadError(null)}
-                  />
-                </div>
-              )}
-
-              {jobMessage && (
-                <div className="mb-3 flex items-center justify-between rounded-[8px] border border-[#4CA87A]/25 bg-[#4CA87A]/10 px-3.5 py-2.5 text-[13px] text-[#4CA87A]">
-                  <span>{jobMessage}</span>
-                  <button
-                    type="button"
-                    onClick={() => setJobMessage(null)}
-                    className="text-[#4CA87A]/75 hover:text-[#4CA87A]"
-                  >
-                    <X className="h-3.5 w-3.5" strokeWidth={1.5} />
-                  </button>
-                </div>
-              )}
-
-              {!previewData ? (
-                <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
-                  <div
-                    onDragOver={(e) => {
-                      e.preventDefault();
-                      setDragActive(true);
-                    }}
-                    onDragLeave={() => setDragActive(false)}
-                    onDrop={(e) => {
-                      e.preventDefault();
-                      setDragActive(false);
-                      const files = Array.from(e.dataTransfer.files);
-                      if (files.length > 0) setSelectedFiles(files);
-                    }}
-                    className={`flex flex-col items-center justify-center rounded-[8px] border border-dashed px-6 py-8 text-center transition-colors lg:col-span-7 ${
-                      dragActive
-                        ? "border-[#D4A359] bg-[#D4A359]/10"
-                        : "border-[#F4F1EA]/14 bg-[#0A0B0E]"
-                    }`}
-                  >
-                    <FileSpreadsheet className="h-7 w-7 text-[#B5B0A6]" strokeWidth={1.5} />
-                    <p className="mt-2.5 text-[13px] font-medium text-[#F4F1EA]">
-                      Drag and drop dataset files here, or browse
-                    </p>
-                    <p className="mt-1 text-[11px] text-[#7C7870]">
-                      CSV, XLSX, XLS, JSON, or Parquet
-                    </p>
-                    <label className="mt-4 inline-flex cursor-pointer items-center gap-2 rounded-[6px] border border-[#F4F1EA]/12 bg-[#14161A] px-3.5 py-1.5 text-[12px] font-medium text-[#F4F1EA] transition-colors hover:bg-[#1C1F25]">
-                      <Upload className="h-3.5 w-3.5" strokeWidth={1.5} />
-                      Choose file(s)
-                      <input
-                        type="file"
-                        multiple
-                        accept=".csv,.xlsx,.xls,.json,.parquet"
-                        className="hidden"
-                        onChange={(e) => {
-                          const files = Array.from(e.target.files || []);
-                          setSelectedFiles(files);
-                        }}
-                      />
-                    </label>
-
-                    {selectedFiles.length > 0 && (
-                      <div className="mt-3 flex flex-wrap justify-center gap-1.5">
-                        {selectedFiles.map((f) => (
-                          <span
-                            key={f.name}
-                            className="rounded-[6px] border border-[#F4F1EA]/12 bg-[#14161A] px-2.5 py-0.5 font-mono text-[11px] text-[#F4F1EA]"
-                          >
-                            {f.name} ({formatBytes(f.size)})
-                          </span>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-
-                  <div className="flex flex-col justify-between space-y-3 rounded-[8px] border border-[#F4F1EA]/[0.08] bg-[#0A0B0E] p-4 lg:col-span-5">
-                    <div className="space-y-3">
-                      <div>
-                        <label className="block text-[12px] font-medium text-[#B5B0A6]">
-                          Table name override (optional)
-                        </label>
-                        <input
-                          type="text"
-                          value={tableNameOverride}
-                          onChange={(e) => setTableNameOverride(e.target.value)}
-                          placeholder="Auto-derived from filename"
-                          className="mt-1 h-8 w-full rounded-[6px] border border-[#F4F1EA]/10 bg-[#14161A] px-2.5 text-[12px] text-[#F4F1EA] placeholder-[#7C7870] focus:border-[#D4A359] focus:outline-none"
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-[12px] font-medium text-[#B5B0A6]">
-                          Excel sheet name (optional)
-                        </label>
-                        <input
-                          type="text"
-                          value={sheetName}
-                          onChange={(e) => setSheetName(e.target.value)}
-                          placeholder="First sheet by default"
-                          className="mt-1 h-8 w-full rounded-[6px] border border-[#F4F1EA]/10 bg-[#14161A] px-2.5 text-[12px] text-[#F4F1EA] placeholder-[#7C7870] focus:border-[#D4A359] focus:outline-none"
-                        />
-                      </div>
-                    </div>
-
-                    {activeJob && (
-                      <div className="rounded-[6px] border border-[#D4A359]/30 bg-[#D4A359]/12 px-3 py-2 text-[12px] text-[#E8C991]">
-                        Status: <span className="font-mono">{activeJob.status}</span>
-                        {activeJob.stage ? ` · ${activeJob.stage}` : ""}
-                      </div>
-                    )}
-
-                    <div className="flex flex-wrap gap-2 pt-2">
-                      <button
-                        type="button"
-                        disabled={selectedFiles.length === 0 || uploading}
-                        onClick={handlePreviewUpload}
-                        className="flex-1 rounded-[7px] bg-[#D4A359] px-3 py-2 text-[12px] font-semibold text-[#0D0E11] transition-colors hover:bg-[#D4A359]/90 disabled:opacity-45"
-                      >
-                        {uploading ? "Processing" : "Preview and cleanse"}
-                      </button>
-                      <button
-                        type="button"
-                        disabled={selectedFiles.length === 0 || uploading}
-                        onClick={handleDirectUpload}
-                        className="rounded-[7px] border border-[#F4F1EA]/12 bg-[#14161A] px-3.5 py-2 text-[12px] font-medium text-[#F4F1EA] transition-colors hover:bg-[#1C1F25] disabled:opacity-45"
-                      >
-                        Direct ingest
-                      </button>
-                    </div>
-                  </div>
-                </div>
-              ) : (
-                <div className="space-y-4">
-                  <div className="flex flex-wrap items-center justify-between gap-3 rounded-[8px] border border-[#D4A359]/30 bg-[#D4A359]/10 p-3.5">
-                    <div>
-                      <div className="text-[13px] font-semibold text-[#F4F1EA]">
-                        Cleaning preview: {previewData.table_name}
-                      </div>
-                      <div className="mt-0.5 font-mono text-[11px] text-[#B5B0A6]">
-                        Raw: {previewData.raw_shape[0]}×{previewData.raw_shape[1]} → Clean:{" "}
-                        {previewData.clean_shape[0]}×{previewData.clean_shape[1]} · Format:{" "}
-                        {previewData.ingestion.format}
-                      </div>
-                    </div>
-                    <div className="flex items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={handleRejectPreview}
-                        disabled={uploading}
-                        className="rounded-[6px] border border-[#F4F1EA]/12 bg-[#14161A] px-3 py-1.5 text-[12px] font-medium text-[#B5B0A6] hover:text-[#F4F1EA]"
-                      >
-                        Reject
-                      </button>
-                      <button
-                        type="button"
-                        onClick={handleApprovePreview}
-                        disabled={uploading}
-                        className="inline-flex items-center gap-1.5 rounded-[6px] bg-[#4CA87A] px-3.5 py-1.5 text-[12px] font-semibold text-[#0D0E11] hover:bg-[#4CA87A]/90"
-                      >
-                        <Check className="h-3.5 w-3.5" strokeWidth={1.5} />
-                        {uploading ? "Ingesting" : "Approve and commit"}
-                      </button>
-                    </div>
-                  </div>
-
-                  {previewData.warnings.length > 0 && (
-                    <div className="rounded-[8px] border border-[#D49A45]/25 bg-[#D49A45]/10 p-3 text-[12px] text-[#D49A45]">
-                      {previewData.warnings.map((w, i) => (
-                        <div key={i} className="flex items-center gap-2">
-                          <AlertTriangle className="h-3.5 w-3.5 shrink-0" strokeWidth={1.5} />
-                          <span>{w}</span>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-
+              <div className="flex flex-col justify-between space-y-3 rounded-[10px] border border-[#F2F6F9]/[0.08] bg-[#0E1319] p-4 lg:col-span-5">
+                <div className="space-y-3">
                   <div>
-                    <div className="mb-2 text-[12px] font-medium text-[#B5B0A6]">
-                      Cleaned sample preview
-                    </div>
-                    <DataTable
-                      rows={previewData.clean_sample}
-                      pageSize={5}
-                      compact
+                    <label className="block text-[11px] font-medium text-[#9FB0C3]">
+                      Table Name Override (optional)
+                    </label>
+                    <input
+                      type="text"
+                      value={tableNameOverride}
+                      onChange={(e) => setTableNameOverride(e.target.value)}
+                      placeholder="Auto-derived from filename"
+                      className="mt-1 h-8 w-full rounded-[6px] border border-[#F2F6F9]/12 bg-[#151A21] px-2.5 text-[12px] text-[#F2F6F9] placeholder-[#6B7D92] focus:border-[#438BEF] focus:outline-none"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-medium text-[#9FB0C3]">
+                      Excel Sheet Name (optional)
+                    </label>
+                    <input
+                      type="text"
+                      value={sheetName}
+                      onChange={(e) => setSheetName(e.target.value)}
+                      placeholder="First sheet by default"
+                      className="mt-1 h-8 w-full rounded-[6px] border border-[#F2F6F9]/12 bg-[#151A21] px-2.5 text-[12px] text-[#F2F6F9] placeholder-[#6B7D92] focus:border-[#438BEF] focus:outline-none"
                     />
                   </div>
                 </div>
-              )}
+
+                {activeJob && (
+                  <div className="rounded-[6px] border border-[#438BEF]/25 bg-[#438BEF]/10 px-3 py-2 text-[12px] text-[#60A5FA]">
+                    Status: <span className="font-mono">{activeJob.status}</span>
+                    {activeJob.stage ? ` · ${activeJob.stage}` : ""}
+                  </div>
+                )}
+
+                <div className="flex flex-wrap gap-2 pt-2">
+                  <button
+                    type="button"
+                    disabled={selectedFiles.length === 0 || uploading}
+                    onClick={handlePreviewUpload}
+                    className="flex-1 rounded-[6px] bg-[#438BEF] px-3 py-2 text-[12px] font-semibold text-white hover:bg-[#438BEF]/90 disabled:opacity-45"
+                  >
+                    {uploading ? "Processing..." : "Preview & Cleanse"}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={selectedFiles.length === 0 || uploading}
+                    onClick={handleDirectUpload}
+                    className="rounded-[6px] border border-[#F2F6F9]/12 bg-[#151A21] px-3 py-2 text-[12px] font-medium text-[#F2F6F9] hover:border-[#438BEF]/40 disabled:opacity-45"
+                  >
+                    Direct Ingest
+                  </button>
+                </div>
+              </div>
             </div>
-          </motion.section>
-        )}
-      </AnimatePresence>
+          ) : (
+            <div className="space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-[8px] border border-[#438BEF]/30 bg-[#438BEF]/10 p-3.5">
+                <div>
+                  <div className="text-[13px] font-semibold text-[#F2F6F9]">
+                    Cleaning Preview: {previewData.table_name}
+                  </div>
+                  <div className="mt-0.5 font-mono text-[11px] text-[#9FB0C3]">
+                    Raw: {previewData.raw_shape[0]}×{previewData.raw_shape[1]} → Clean:{" "}
+                    {previewData.clean_shape[0]}×{previewData.clean_shape[1]} · Format:{" "}
+                    {previewData.ingestion.format}
+                  </div>
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={handleRejectPreview}
+                    disabled={uploading}
+                    className="rounded-[6px] border border-[#F2F6F9]/15 bg-[#151A21] px-3 py-1.5 text-[12px] font-medium text-[#9FB0C3] hover:text-[#F2F6F9]"
+                  >
+                    Reject
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleApprovePreview}
+                    disabled={uploading}
+                    className="inline-flex items-center gap-1.5 rounded-[6px] bg-[#34D399] px-3.5 py-1.5 text-[12px] font-semibold text-[#0B0F14] hover:bg-[#34D399]/90"
+                  >
+                    <Check className="h-3.5 w-3.5" />
+                    {uploading ? "Ingesting..." : "Approve & Commit"}
+                  </button>
+                </div>
+              </div>
+
+              {previewData.warnings.length > 0 && (
+                <div className="rounded-[8px] border border-[#FBBF24]/25 bg-[#FBBF24]/10 p-3 text-[12px] text-[#FBBF24]">
+                  {previewData.warnings.map((w, i) => (
+                    <div key={i} className="flex items-center gap-2">
+                      <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                      <span>{w}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              <div>
+                <div className="mb-2 text-[12px] font-semibold text-[#9FB0C3]">
+                  Cleaned Sample Preview
+                </div>
+                <DataTable
+                  rows={previewData.clean_sample}
+                  pageSize={5}
+                  compact
+                />
+              </div>
+            </div>
+          )}
+        </section>
+      )}
 
       {/* Main Split: Dataset Library (4 cols) + Dataset Explorer (8 cols) */}
       <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
-        <div className="dp-panel flex flex-col rounded-[10px] p-4 lg:col-span-4">
+        {/* Dataset Library */}
+        <div className="dp-panel flex flex-col rounded-[12px] p-4 lg:col-span-4">
           <div className="mb-3 flex items-center justify-between">
-            <h2 className="font-display text-[14px] font-semibold text-[#F4F1EA]">
-              Dataset library ({datasets.length})
+            <h2 className="font-display text-[14px] font-semibold text-[#F2F6F9]">
+              Dataset Library ({datasets.length})
             </h2>
             <select
               aria-label="Sort datasets"
@@ -666,7 +743,7 @@ export function DataWorkspacePage() {
               onChange={(e) =>
                 setSortBy(e.target.value as "name" | "rows" | "quality")
               }
-              className="h-7 rounded-[6px] border border-[#F4F1EA]/10 bg-[#0A0B0E] px-2 text-[11px] text-[#B5B0A6] focus:outline-none"
+              className="h-7 rounded-[6px] border border-[#F2F6F9]/12 bg-[#0E1319] px-2 text-[11px] text-[#9FB0C3] focus:outline-none"
             >
               <option value="name">Sort: Name</option>
               <option value="rows">Sort: Rows</option>
@@ -675,24 +752,21 @@ export function DataWorkspacePage() {
           </div>
 
           <div className="relative mb-3">
-            <Search
-              className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[#7C7870]"
-              strokeWidth={1.5}
-            />
+            <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[#6B7D92]" />
             <input
               type="text"
               value={searchTerm}
               onChange={(e) => setSearchTerm(e.target.value)}
-              placeholder="Filter tables or domains"
-              className="h-8 w-full rounded-[6px] border border-[#F4F1EA]/10 bg-[#0A0B0E] pl-8 pr-3 text-[12px] text-[#F4F1EA] placeholder-[#7C7870] focus:border-[#D4A359] focus:outline-none"
+              placeholder="Filter tables or domains..."
+              className="h-8 w-full rounded-[6px] border border-[#F2F6F9]/12 bg-[#0E1319] pl-8 pr-3 text-[12px] text-[#F2F6F9] placeholder-[#6B7D92] focus:border-[#438BEF] focus:outline-none"
             />
           </div>
 
           {datasetsLoading ? (
             <LoadingSkeleton rows={5} />
           ) : filteredDatasets.length === 0 ? (
-            <div className="dp-sunken rounded-[8px] px-4 py-8 text-center text-[12px] text-[#7C7870]">
-              No matching datasets found
+            <div className="dp-sunken rounded-[8px] px-4 py-8 text-center text-[12px] text-[#9FB0C3]">
+              No matching datasets found.
             </div>
           ) : (
             <div className="max-h-[580px] space-y-1.5 overflow-y-auto pr-1">
@@ -703,27 +777,26 @@ export function DataWorkspacePage() {
                     key={ds.table_name}
                     type="button"
                     onClick={() => setSelectedDataset(ds.table_name)}
-                    className={`w-full rounded-[8px] border p-3 text-left transition-colors ${
-                      active
-                        ? "border-[#D4A359]/45 bg-[#1C1F25]"
-                        : "border-[#F4F1EA]/[0.06] bg-[#0A0B0E] hover:border-[#F4F1EA]/16 hover:bg-[#14161A]"
-                    }`}
+                    className={`w-full rounded-[8px] border p-3 text-left transition-all ${active
+                      ? "border-[#438BEF]/45 bg-[#438BEF]/12"
+                      : "border-[#F2F6F9]/[0.06] bg-[#0E1319] hover:border-[#F2F6F9]/15 hover:bg-[#1B222C]"
+                      }`}
                   >
                     <div className="flex items-center justify-between gap-2">
-                      <span className="truncate font-mono text-[13px] font-medium text-[#F4F1EA]">
+                      <span className="truncate font-mono text-[13px] font-medium text-[#F2F6F9]">
                         {ds.table_name}
                       </span>
-                      <span className="font-mono text-[11px] text-[#7C7870]">
+                      <span className="font-mono text-[11px] text-[#9FB0C3]">
                         v{ds.version}
                       </span>
                     </div>
-                    <div className="mt-1 flex items-center justify-between text-[11px] text-[#B5B0A6]">
-                      <span className="tabular-nums font-mono">
+                    <div className="mt-1.5 flex items-center justify-between text-[11px] text-[#9FB0C3]">
+                      <span className="tabular-nums">
                         {ds.rows_clean.toLocaleString()} rows
                       </span>
                       <span>
                         {ds.domain || "general"} ·{" "}
-                        <span className="tabular-nums font-mono text-[#4CA87A]">
+                        <span className="tabular-nums text-[#34D399]">
                           {Math.round(ds.clean_score)}%
                         </span>
                       </span>
@@ -735,10 +808,11 @@ export function DataWorkspacePage() {
           )}
         </div>
 
-        <div className="dp-panel rounded-[10px] p-5 lg:col-span-8">
+        {/* Dataset Detail & Schema Explorer */}
+        <div className="dp-panel rounded-[12px] p-5 lg:col-span-8">
           {!selectedDataset ? (
             <EmptyState
-              icon={<Database className="h-5 w-5" strokeWidth={1.5} />}
+              icon={<Database className="h-5 w-5" />}
               title="Select a dataset to inspect"
               description="Choose a dataset from the library or upload a new file to explore its schema, statistics, quality profile, and relationships."
             />
@@ -752,19 +826,20 @@ export function DataWorkspacePage() {
                 />
               )}
 
-              <div className="flex flex-wrap items-start justify-between gap-3 border-b border-[#F4F1EA]/[0.08] pb-4">
+              {/* Dataset Summary Strip */}
+              <div className="flex flex-wrap items-start justify-between gap-3 border-b border-[#F2F6F9]/[0.08] pb-4">
                 <div>
                   <div className="flex flex-wrap items-center gap-2">
-                    <h2 className="font-mono text-[18px] font-semibold text-[#F4F1EA]">
+                    <h2 className="font-mono text-[18px] font-semibold text-[#F2F6F9]">
                       {selectedDataset}
                     </h2>
                     {report && (
                       <>
-                        <StatusBadge tone="neutral">
+                        <StatusBadge tone="primary">
                           v{report.version}
                         </StatusBadge>
                         {report.domain?.domain && (
-                          <StatusBadge tone="neutral">
+                          <StatusBadge tone="info">
                             {report.domain.domain}
                           </StatusBadge>
                         )}
@@ -772,12 +847,12 @@ export function DataWorkspacePage() {
                     )}
                   </div>
                   {report && (
-                    <div className="mt-1.5 flex flex-wrap items-center gap-4 text-[12px] text-[#B5B0A6]">
-                      <span className="tabular-nums font-mono">
+                    <div className="mt-1.5 flex flex-wrap items-center gap-4 text-[12px] text-[#9FB0C3]">
+                      <span className="tabular-nums">
                         {report.rows_clean.toLocaleString()} clean rows (
                         {report.rows_raw.toLocaleString()} raw)
                       </span>
-                      <span className="tabular-nums font-mono">
+                      <span className="tabular-nums">
                         {report.columns_count} columns
                       </span>
                       {report.ingestion?.format && (
@@ -787,7 +862,7 @@ export function DataWorkspacePage() {
                         </span>
                       )}
                       {report.quality?.clean_score != null && (
-                        <span className="tabular-nums font-mono text-[#4CA87A]">
+                        <span className="tabular-nums text-[#34D399]">
                           Quality {Math.round(report.quality.clean_score)}%
                         </span>
                       )}
@@ -796,6 +871,14 @@ export function DataWorkspacePage() {
                 </div>
 
                 <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={handleOpenCleanPreview}
+                    className="inline-flex h-8 items-center gap-1.5 rounded-[6px] border border-[#D4A359]/35 bg-[#D4A359]/12 px-3 text-[12px] font-medium text-[#E9C482] transition-colors hover:bg-[#D4A359]/22"
+                  >
+                    <Sparkles className="h-3.5 w-3.5" strokeWidth={1.5} />
+                    Clean Dataset
+                  </button>
                   <button
                     type="button"
                     onClick={handleOpenHtmlReport}
@@ -818,450 +901,421 @@ export function DataWorkspacePage() {
                 </div>
               </div>
 
-              <div className="flex flex-wrap gap-1 border-b border-[#F4F1EA]/[0.08] pb-2">
+              {/* Detail Tabs */}
+              <div className="flex flex-wrap gap-1 border-b border-[#F2F6F9]/[0.08] pb-2">
                 {(
                   [
-                    { id: "schema", label: "Schema & profile" },
-                    { id: "report", label: "Executive report" },
+                    { id: "schema", label: "Schema & Profile" },
+                    { id: "report", label: "Executive Report" },
                     {
                       id: "relationships",
                       label: `Relationships (${datasetRelationships.length})`,
                     },
                     { id: "versions", label: `Versions (${versions.length})` },
-                    { id: "append", label: "Append records" },
+                    { id: "append", label: "Append Records" },
                   ] as const
-                ).map((tab) => {
-                  const isActive = activeTab === tab.id;
-                  return (
-                    <button
-                      key={tab.id}
-                      type="button"
-                      onClick={() => setActiveTab(tab.id)}
-                      className={`relative rounded-[6px] px-3 py-1.5 text-[12px] font-medium transition-colors ${
-                        isActive
-                          ? "text-[#F4F1EA]"
-                          : "text-[#7C7870] hover:text-[#F4F1EA]"
+                ).map((tab) => (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    onClick={() => setActiveTab(tab.id)}
+                    className={`rounded-[6px] px-3 py-1.5 text-[12px] font-medium transition-colors ${activeTab === tab.id
+                      ? "bg-[#438BEF]/16 text-[#60A5FA]"
+                      : "text-[#9FB0C3] hover:bg-[#0E1319] hover:text-[#F2F6F9]"
                       }`}
-                    >
-                      {isActive && (
-                        <motion.span
-                          layoutId="data-tab-indicator"
-                          transition={springNav}
-                          className="absolute inset-0 rounded-[6px] bg-[#1C1F25]"
-                        />
-                      )}
-                      <span className="relative z-10">{tab.label}</span>
-                    </button>
-                  );
-                })}
+                  >
+                    {tab.label}
+                  </button>
+                ))}
               </div>
 
               {reportLoading ? (
                 <LoadingSkeleton rows={6} />
               ) : (
-                <AnimatePresence mode="wait">
-                  <motion.div
-                    key={activeTab}
-                    initial={{ opacity: 0, y: 4 }}
-                    animate={{ opacity: 1, y: 0 }}
-                    exit={{ opacity: 0, y: -4 }}
-                    transition={transitionFast}
-                  >
-                    {activeTab === "schema" && (
-                      <div className="space-y-3">
-                        <div className="flex items-center justify-between gap-2">
-                          <input
-                            type="text"
-                            value={colFilter}
-                            onChange={(e) => setColFilter(e.target.value)}
-                            placeholder="Filter columns by name or type"
-                            className="h-8 w-full max-w-xs rounded-[6px] border border-[#F4F1EA]/10 bg-[#0A0B0E] px-3 text-[12px] text-[#F4F1EA] placeholder-[#7C7870] focus:border-[#D4A359] focus:outline-none"
-                          />
-                          <span className="font-mono text-[11px] text-[#7C7870]">
-                            {filteredColumns.length} columns
-                          </span>
-                        </div>
+                <>
+                  {/* TAB 1: Schema & Profile */}
+                  {activeTab === "schema" && (
+                    <div className="space-y-3">
+                      <div className="flex items-center justify-between gap-2">
+                        <input
+                          type="text"
+                          value={colFilter}
+                          onChange={(e) => setColFilter(e.target.value)}
+                          placeholder="Filter columns by name or type..."
+                          className="h-8 w-full max-w-xs rounded-[6px] border border-[#F2F6F9]/12 bg-[#0E1319] px-3 text-[12px] text-[#F2F6F9] placeholder-[#6B7D92] focus:border-[#438BEF] focus:outline-none"
+                        />
+                        <span className="font-mono text-[11px] text-[#6B7D92]">
+                          {filteredColumns.length} columns
+                        </span>
+                      </div>
 
-                        {filteredColumns.length === 0 ? (
-                          <div className="dp-sunken rounded-[8px] p-6 text-center text-[13px] text-[#7C7870]">
-                            No column profile metadata available
-                          </div>
-                        ) : (
-                          <div className="overflow-x-auto rounded-[8px] border border-[#F4F1EA]/[0.08] bg-[#0A0B0E]">
-                            <table className="w-full border-collapse text-left text-[12px]">
-                              <thead>
-                                <tr className="border-b border-[#F4F1EA]/[0.08] bg-[#14161A] text-[12px] font-medium text-[#B5B0A6]">
-                                  <th className="px-3 py-2">Column</th>
-                                  <th className="px-3 py-2">Type</th>
-                                  <th className="px-3 py-2 text-right">Nulls</th>
-                                  <th className="px-3 py-2 text-right">Distinct</th>
-                                  <th className="px-3 py-2 text-right">Min / Max</th>
-                                  <th className="px-3 py-2">Sample values</th>
-                                </tr>
-                              </thead>
-                              <tbody className="divide-y divide-[#F4F1EA]/[0.05]">
-                                {filteredColumns.map((col) => {
-                                  const isLinked = datasetRelationships.some(
-                                    (r) =>
-                                      (r.from_table === selectedDataset &&
-                                        r.from_column === col.name) ||
-                                      (r.to_table === selectedDataset &&
-                                        r.to_column === col.name)
-                                  );
-                                  return (
-                                    <tr
-                                      key={col.name}
-                                      className="transition-colors hover:bg-[#14161A]"
-                                    >
-                                      <td className="px-3 py-2 font-mono font-medium text-[#F4F1EA]">
-                                        <div className="flex items-center gap-1.5">
-                                          {(isLinked ||
-                                            col.is_primary_key_candidate ||
-                                            col.is_foreign_key_candidate) && (
-                                            <span
-                                              title={
-                                                col.is_primary_key_candidate
-                                                  ? "Primary key candidate"
-                                                  : "Linked / Foreign key"
-                                              }
-                                            >
-                                              <KeyRound
-                                                className="h-3 w-3 text-[#D4A359]"
-                                                strokeWidth={1.5}
-                                              />
-                                            </span>
-                                          )}
-                                          <span>{col.name}</span>
-                                          {col.is_primary_key_candidate && (
-                                            <span className="rounded bg-[#D4A359]/15 px-1 py-0.5 text-[9px] font-semibold text-[#E8C991]">
-                                              PK
-                                            </span>
-                                          )}
-                                          {col.is_foreign_key_candidate && (
-                                            <span className="rounded border border-[#F4F1EA]/15 bg-[#14161A] px-1 py-0.5 text-[9px] font-semibold text-[#B5B0A6]">
-                                              FK
-                                            </span>
-                                          )}
-                                          {col.is_kpi_candidate && (
-                                            <span className="rounded bg-[#4CA87A]/12 px-1 py-0.5 text-[9px] font-semibold text-[#4CA87A]">
-                                              KPI
-                                            </span>
-                                          )}
-                                        </div>
-                                      </td>
-                                      <td className="px-3 py-2">
-                                        <span className="rounded bg-[#14161A] px-1.5 py-0.5 font-mono text-[11px] text-[#B5B0A6]">
-                                          {col.type ||
-                                            col.logical_type ||
-                                            col.dtype ||
-                                            "unknown"}
-                                        </span>
-                                      </td>
-                                      <td className="tabular-nums px-3 py-2 text-right font-mono text-[#B5B0A6]">
-                                        {col.null_count != null
-                                          ? `${col.null_count} (${(col.null_pct ?? 0).toFixed(1)}%)`
-                                          : col.null_pct != null
+                      {filteredColumns.length === 0 ? (
+                        <div className="dp-sunken rounded-[8px] p-6 text-center text-[13px] text-[#9FB0C3]">
+                          No column profile metadata available.
+                        </div>
+                      ) : (
+                        <div className="overflow-x-auto rounded-[8px] border border-[#F2F6F9]/[0.08] bg-[#0E1319]">
+                          <table className="w-full border-collapse text-left text-[12px]">
+                            <thead>
+                              <tr className="border-b border-[#F2F6F9]/[0.08] bg-[#151A21] text-[11px] uppercase tracking-wider text-[#9FB0C3]">
+                                <th className="px-3 py-2">Column</th>
+                                <th className="px-3 py-2">Type</th>
+                                <th className="px-3 py-2 text-right">Nulls</th>
+                                <th className="px-3 py-2 text-right">Unique</th>
+                                <th className="px-3 py-2 text-right">Min / Max</th>
+                                <th className="px-3 py-2">Sample Values</th>
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-[#F2F6F9]/[0.05]">
+                              {filteredColumns.map((col) => {
+                                const isLinked = datasetRelationships.some(
+                                  (r) =>
+                                    (r.from_table === selectedDataset &&
+                                      r.from_column === col.name) ||
+                                    (r.to_table === selectedDataset &&
+                                      r.to_column === col.name)
+                                );
+                                return (
+                                  <tr
+                                    key={col.name}
+                                    className="hover:bg-[#151A21]/70"
+                                  >
+                                    <td className="px-3 py-2 font-mono font-medium text-[#F2F6F9]">
+                                      <div className="flex items-center gap-1.5">
+                                        {(isLinked || col.is_primary_key_candidate || col.is_foreign_key_candidate) && (
+                                          <span title={col.is_primary_key_candidate ? "Primary key candidate" : "Linked / Foreign key"}>
+                                            <KeyRound className="h-3 w-3 text-[#438BEF]" />
+                                          </span>
+                                        )}
+                                        <span>{col.name}</span>
+                                        {col.is_primary_key_candidate && (
+                                          <span className="rounded bg-[#438BEF]/15 px-1 py-0.5 text-[9px] font-semibold text-[#60A5FA]">
+                                            PK
+                                          </span>
+                                        )}
+                                        {col.is_foreign_key_candidate && (
+                                          <span className="rounded bg-[#A78BFA]/15 px-1 py-0.5 text-[9px] font-semibold text-[#C4B5FD]">
+                                            FK
+                                          </span>
+                                        )}
+                                        {col.is_kpi_candidate && (
+                                          <span className="rounded bg-[#34D399]/15 px-1 py-0.5 text-[9px] font-semibold text-[#34D399]">
+                                            KPI
+                                          </span>
+                                        )}
+                                      </div>
+                                    </td>
+                                    <td className="px-3 py-2">
+                                      <span className="rounded bg-[#151A21] px-1.5 py-0.5 font-mono text-[11px] text-[#38BDF8]">
+                                        {col.type || col.logical_type || col.dtype || "unknown"}
+                                      </span>
+                                    </td>
+                                    <td className="tabular-nums px-3 py-2 text-right font-mono text-[#9FB0C3]">
+                                      {col.null_count != null
+                                        ? `${col.null_count} (${(col.null_pct ?? 0).toFixed(1)}%)`
+                                        : col.null_pct != null
                                           ? `${col.null_pct.toFixed(1)}%`
                                           : "—"}
-                                      </td>
-                                      <td className="tabular-nums px-3 py-2 text-right font-mono text-[#B5B0A6]">
-                                        {(col.distinct_count ?? col.unique_count) != null
-                                          ? (col.distinct_count ?? col.unique_count)!.toLocaleString()
-                                          : "—"}
-                                      </td>
-                                      <td className="tabular-nums px-3 py-2 text-right font-mono text-[11px] text-[#7C7870]">
-                                        {col.min != null || col.max != null
-                                          ? `${col.min ?? "—"} .. ${col.max ?? "—"}`
-                                          : "—"}
-                                      </td>
-                                      <td className="max-w-[220px] truncate px-3 py-2 text-[11px] text-[#7C7870]">
-                                        {col.sample_values
-                                          ?.slice(0, 3)
-                                          .map((v) => String(v))
-                                          .join(", ") || "—"}
-                                      </td>
-                                    </tr>
-                                  );
-                                })}
-                              </tbody>
-                            </table>
-                          </div>
-                        )}
-                      </div>
-                    )}
-
-                    {activeTab === "report" && report && (
-                      <div className="space-y-4">
-                        {report.executive_summary && (
-                          <div className="dp-sunken rounded-[8px] p-4">
-                            <div className="text-[12px] font-medium text-[#B5B0A6]">
-                              Executive summary
-                            </div>
-                            <p className="mt-1.5 text-[13px] leading-relaxed text-[#F4F1EA]">
-                              {report.executive_summary}
-                            </p>
-                          </div>
-                        )}
-
-                        {report.key_metrics && report.key_metrics.length > 0 && (
-                          <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
-                            {report.key_metrics.slice(0, 6).map((m, idx) => (
-                              <div
-                                key={idx}
-                                className="dp-sunken rounded-[8px] p-3"
-                              >
-                                <div className="text-[11px] text-[#7C7870]">
-                                  {m.name}
-                                </div>
-                                <div className="mt-1 tabular-nums font-mono text-[16px] font-semibold text-[#F4F1EA]">
-                                  {String(m.value)}
-                                  {m.unit ? ` ${m.unit}` : ""}
-                                </div>
-                              </div>
-                            ))}
-                          </div>
-                        )}
-
-                        {report.recommendations &&
-                          report.recommendations.length > 0 && (
-                            <div className="dp-sunken rounded-[8px] p-4">
-                              <div className="text-[12px] font-medium text-[#F4F1EA]">
-                                Recommendations
-                              </div>
-                              <ul className="mt-2 list-disc space-y-1 pl-4 text-[12px] text-[#B5B0A6]">
-                                {report.recommendations.map((rec, i) => (
-                                  <li key={i}>{rec}</li>
-                                ))}
-                              </ul>
-                            </div>
-                          )}
-                      </div>
-                    )}
-
-                    {activeTab === "relationships" && (
-                      <div className="space-y-3">
-                        <div className="flex items-center justify-between">
-                          <span className="text-[12px] text-[#B5B0A6]">
-                            Detected and confirmed join keys synced with Neo4j
-                          </span>
-                          <button
-                            type="button"
-                            onClick={async () => {
-                              setRelLoading(true);
-                              try {
-                                await api.detectRelationships();
-                                await loadRelationships();
-                              } finally {
-                                setRelLoading(false);
-                              }
-                            }}
-                            disabled={relLoading}
-                            className="inline-flex items-center gap-1.5 rounded-[6px] border border-[#F4F1EA]/12 bg-[#0A0B0E] px-3 py-1.5 text-[12px] font-medium text-[#F4F1EA] transition-colors hover:bg-[#1C1F25]"
-                          >
-                            <RefreshCw
-                              className={`h-3.5 w-3.5 ${
-                                relLoading ? "animate-spin" : ""
-                              }`}
-                              strokeWidth={1.5}
-                            />
-                            Detect relationships
-                          </button>
+                                    </td>
+                                    <td className="tabular-nums px-3 py-2 text-right font-mono text-[#9FB0C3]">
+                                      {(col.distinct_count ?? col.unique_count) != null
+                                        ? (col.distinct_count ?? col.unique_count)!.toLocaleString()
+                                        : "—"}
+                                    </td>
+                                    <td className="tabular-nums px-3 py-2 text-right font-mono text-[11px] text-[#9FB0C3]">
+                                      {col.min != null || col.max != null
+                                        ? `${col.min ?? "—"} .. ${col.max ?? "—"}`
+                                        : "—"}
+                                    </td>
+                                    <td className="max-w-[220px] truncate px-3 py-2 text-[11px] text-[#6B7D92]">
+                                      {col.sample_values
+                                        ?.slice(0, 3)
+                                        .map((v) => String(v))
+                                        .join(", ") || "—"}
+                                    </td>
+                                  </tr>
+                                );
+                              })}
+                            </tbody>
+                          </table>
                         </div>
+                      )}
+                    </div>
+                  )}
 
-                        {datasetRelationships.length === 0 ? (
-                          <div className="dp-sunken rounded-[8px] p-6 text-center text-[12px] text-[#7C7870]">
-                            No relationships found for {selectedDataset}
+                  {/* TAB 2: Executive Report */}
+                  {activeTab === "report" && report && (
+                    <div className="space-y-4">
+                      {report.executive_summary && (
+                        <div className="dp-sunken rounded-[8px] p-4">
+                          <div className="text-[11px] font-semibold uppercase tracking-wider text-[#438BEF]">
+                            Executive Summary
                           </div>
-                        ) : (
-                          <div className="space-y-2">
-                            {datasetRelationships.map((rel) => (
-                              <div
-                                key={rel.id}
-                                className="flex flex-wrap items-center justify-between gap-2 rounded-[8px] border border-[#F4F1EA]/[0.06] bg-[#0A0B0E] p-3"
-                              >
-                                <div className="flex items-center gap-2 font-mono text-[12px]">
-                                  <Link2 className="h-3.5 w-3.5 text-[#7C7870]" strokeWidth={1.5} />
-                                  <span className="text-[#F4F1EA]">
-                                    {rel.from_table}.{rel.from_column}
-                                  </span>
-                                  <span className="text-[#7C7870]">→</span>
-                                  <span className="text-[#F4F1EA]">
-                                    {rel.to_table}.{rel.to_column}
-                                  </span>
-                                  <StatusBadge
-                                    tone={
-                                      rel.status === "confirmed"
-                                        ? "success"
-                                        : rel.status === "rejected"
+                          <p className="mt-1.5 text-[13px] leading-relaxed text-[#F2F6F9]">
+                            {report.executive_summary}
+                          </p>
+                        </div>
+                      )}
+
+                      {report.key_metrics && report.key_metrics.length > 0 && (
+                        <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
+                          {report.key_metrics.slice(0, 6).map((m, idx) => (
+                            <div
+                              key={idx}
+                              className="dp-sunken rounded-[8px] p-3"
+                            >
+                              <div className="text-[11px] text-[#9FB0C3]">
+                                {m.name}
+                              </div>
+                              <div className="mt-1 tabular-nums font-mono text-[16px] font-semibold text-[#F2F6F9]">
+                                {String(m.value)}
+                                {m.unit ? ` ${m.unit}` : ""}
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+
+                      {report.recommendations &&
+                        report.recommendations.length > 0 && (
+                          <div className="dp-sunken rounded-[8px] p-4">
+                            <div className="text-[12px] font-semibold text-[#F2F6F9]">
+                              Recommendations
+                            </div>
+                            <ul className="mt-2 list-disc space-y-1 pl-4 text-[12px] text-[#9FB0C3]">
+                              {report.recommendations.map((rec, i) => (
+                                <li key={i}>{rec}</li>
+                              ))}
+                            </ul>
+                          </div>
+                        )}
+                    </div>
+                  )}
+
+                  {/* TAB 3: Relationships */}
+                  {activeTab === "relationships" && (
+                    <div className="space-y-3">
+                      <div className="flex items-center justify-between">
+                        <span className="text-[12px] text-[#9FB0C3]">
+                          Detected &amp; confirmed join keys synced with Neo4j
+                        </span>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            setRelLoading(true);
+                            try {
+                              await api.detectRelationships();
+                              await loadRelationships();
+                            } finally {
+                              setRelLoading(false);
+                            }
+                          }}
+                          disabled={relLoading}
+                          className="inline-flex items-center gap-1.5 rounded-[6px] border border-[#438BEF]/30 bg-[#438BEF]/12 px-3 py-1.5 text-[12px] font-medium text-[#60A5FA] hover:bg-[#438BEF]/20"
+                        >
+                          <RefreshCw
+                            className={`h-3.5 w-3.5 ${relLoading ? "animate-spin" : ""
+                              }`}
+                          />
+                          Detect Relationships
+                        </button>
+                      </div>
+
+                      {datasetRelationships.length === 0 ? (
+                        <div className="dp-sunken rounded-[8px] p-6 text-center text-[12px] text-[#9FB0C3]">
+                          No relationships found for {selectedDataset}.
+                        </div>
+                      ) : (
+                        <div className="space-y-2">
+                          {datasetRelationships.map((rel) => (
+                            <div
+                              key={rel.id}
+                              className="flex flex-wrap items-center justify-between gap-2 rounded-[8px] border border-[#F2F6F9]/[0.07] bg-[#0E1319] p-3"
+                            >
+                              <div className="flex items-center gap-2 font-mono text-[12px]">
+                                <Link2 className="h-3.5 w-3.5 text-[#438BEF]" />
+                                <span className="text-[#F2F6F9]">
+                                  {rel.from_table}.{rel.from_column}
+                                </span>
+                                <span className="text-[#6B7D92]">→</span>
+                                <span className="text-[#F2F6F9]">
+                                  {rel.to_table}.{rel.to_column}
+                                </span>
+                                <StatusBadge
+                                  tone={
+                                    rel.status === "confirmed"
+                                      ? "success"
+                                      : rel.status === "rejected"
                                         ? "danger"
                                         : "warning"
-                                    }
-                                  >
-                                    {rel.status}
-                                  </StatusBadge>
-                                </div>
-                                <div className="flex items-center gap-1.5">
-                                  {rel.status !== "confirmed" && (
-                                    <button
-                                      type="button"
-                                      onClick={async () => {
-                                        await api.confirmRelationship(rel.id);
-                                        await loadRelationships();
-                                      }}
-                                      className="rounded-[6px] border border-[#4CA87A]/25 bg-[#4CA87A]/10 px-2 py-1 text-[11px] font-medium text-[#4CA87A] hover:bg-[#4CA87A]/20"
-                                    >
-                                      Confirm
-                                    </button>
-                                  )}
-                                  {rel.status !== "rejected" && (
-                                    <button
-                                      type="button"
-                                      onClick={async () => {
-                                        await api.rejectRelationship(rel.id);
-                                        await loadRelationships();
-                                      }}
-                                      className="rounded-[6px] border border-[#D49A45]/25 bg-[#D49A45]/10 px-2 py-1 text-[11px] font-medium text-[#D49A45] hover:bg-[#D49A45]/20"
-                                    >
-                                      Reject
-                                    </button>
-                                  )}
+                                  }
+                                >
+                                  {rel.status}
+                                </StatusBadge>
+                              </div>
+                              <div className="flex items-center gap-1.5">
+                                {rel.status !== "confirmed" && (
                                   <button
                                     type="button"
                                     onClick={async () => {
-                                      await api.deleteRelationship(rel.id);
+                                      await api.confirmRelationship(rel.id);
                                       await loadRelationships();
                                     }}
-                                    title="Delete (Admin)"
-                                    className="rounded p-1 text-[#7C7870] hover:text-[#D96B6B]"
+                                    className="rounded border border-[#34D399]/30 bg-[#34D399]/10 px-2 py-1 text-[11px] text-[#34D399] hover:bg-[#34D399]/20"
                                   >
-                                    <Trash2 className="h-3.5 w-3.5" strokeWidth={1.5} />
+                                    Confirm
                                   </button>
-                                </div>
+                                )}
+                                {rel.status !== "rejected" && (
+                                  <button
+                                    type="button"
+                                    onClick={async () => {
+                                      await api.rejectRelationship(rel.id);
+                                      await loadRelationships();
+                                    }}
+                                    className="rounded border border-[#FBBF24]/30 bg-[#FBBF24]/10 px-2 py-1 text-[11px] text-[#FBBF24] hover:bg-[#FBBF24]/20"
+                                  >
+                                    Reject
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={async () => {
+                                    await api.deleteRelationship(rel.id);
+                                    await loadRelationships();
+                                  }}
+                                  title="Delete (Admin)"
+                                  className="rounded p-1 text-[#6B7D92] hover:text-[#F87171]"
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" />
+                                </button>
                               </div>
-                            ))}
-                          </div>
-                        )}
-                      </div>
-                    )}
-
-                    {activeTab === "versions" && (
-                      <div className="space-y-4">
-                        {versions.length === 0 ? (
-                          <div className="dp-sunken rounded-[8px] p-6 text-center text-[12px] text-[#7C7870]">
-                            Only a single version exists or version history is empty
-                          </div>
-                        ) : (
-                          <>
-                            <div className="flex flex-wrap items-center gap-2">
-                              <GitBranch className="h-4 w-4 text-[#7C7870]" strokeWidth={1.5} />
-                              <select
-                                value={fromVer}
-                                onChange={(e) =>
-                                  setFromVer(Number(e.target.value))
-                                }
-                                className="h-8 rounded-[6px] border border-[#F4F1EA]/10 bg-[#0A0B0E] px-2 text-[12px] text-[#F4F1EA]"
-                              >
-                                {versions.map((v) => (
-                                  <option key={v.version} value={v.version}>
-                                    v{v.version} ({v.rows_clean} rows)
-                                  </option>
-                                ))}
-                              </select>
-                              <span className="text-[12px] text-[#7C7870]">→</span>
-                              <select
-                                value={toVer}
-                                onChange={(e) => setToVer(Number(e.target.value))}
-                                className="h-8 rounded-[6px] border border-[#F4F1EA]/10 bg-[#0A0B0E] px-2 text-[12px] text-[#F4F1EA]"
-                              >
-                                {versions.map((v) => (
-                                  <option key={v.version} value={v.version}>
-                                    v{v.version} ({v.rows_clean} rows)
-                                  </option>
-                                ))}
-                              </select>
-                              <button
-                                type="button"
-                                onClick={handleCompareVersions}
-                                disabled={comparing}
-                                className="h-8 rounded-[6px] bg-[#D4A359] px-3 text-[12px] font-semibold text-[#0D0E11] hover:bg-[#DFB574] disabled:opacity-50"
-                              >
-                                {comparing ? "Comparing" : "Compare versions"}
-                              </button>
                             </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
 
-                            {comparison && (
-                              <div className="dp-sunken space-y-3 rounded-[8px] p-4 text-[12px]">
-                                <div className="flex flex-wrap gap-4">
-                                  <span>
-                                    Row delta:{" "}
-                                    <strong className="font-mono text-[#F4F1EA]">
-                                      {comparison.quality_comparison.row_delta >= 0
-                                        ? "+"
-                                        : ""}
-                                      {comparison.quality_comparison.row_delta}
-                                    </strong>
-                                  </span>
-                                  <span>
-                                    Quality delta:{" "}
-                                    <strong className="font-mono text-[#F4F1EA]">
-                                      {comparison.quality_comparison.score_delta.toFixed(
-                                        1
-                                      )}
-                                      %
-                                    </strong>
-                                  </span>
-                                </div>
-                                {comparison.added_columns.length > 0 && (
-                                  <div className="text-[#4CA87A]">
-                                    + Added columns:{" "}
-                                    {comparison.added_columns.join(", ")}
-                                  </div>
-                                )}
-                                {comparison.removed_columns.length > 0 && (
-                                  <div className="text-[#D96B6B]">
-                                    - Removed columns:{" "}
-                                    {comparison.removed_columns.join(", ")}
-                                  </div>
-                                )}
-                              </div>
-                            )}
-                          </>
-                        )}
-                      </div>
-                    )}
-
-                    {activeTab === "append" && (
-                      <form onSubmit={handleAppendRecords} className="space-y-3">
-                        <p className="text-[12px] text-[#B5B0A6]">
-                          Append a JSON array of records directly to{" "}
-                          <code className="font-mono text-[#F4F1EA]">
-                            {selectedDataset}
-                          </code>{" "}
-                          and trigger dataset change events.
-                        </p>
-                        <textarea
-                          rows={6}
-                          value={appendJson}
-                          onChange={(e) => setAppendJson(e.target.value)}
-                          className="w-full rounded-[8px] border border-[#F4F1EA]/10 bg-[#0A0B0E] p-3 font-mono text-[12px] text-[#F4F1EA] focus:border-[#D4A359] focus:outline-none"
-                        />
-                        {appendMsg && (
-                          <div className="text-[12px] text-[#4CA87A]">
-                            {appendMsg}
+                  {/* TAB 4: Versions */}
+                  {activeTab === "versions" && (
+                    <div className="space-y-4">
+                      {versions.length === 0 ? (
+                        <div className="dp-sunken rounded-[8px] p-6 text-center text-[12px] text-[#9FB0C3]">
+                          Only a single version exists or version history is empty.
+                        </div>
+                      ) : (
+                        <>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <GitBranch className="h-4 w-4 text-[#438BEF]" />
+                            <select
+                              value={fromVer}
+                              onChange={(e) =>
+                                setFromVer(Number(e.target.value))
+                              }
+                              className="h-8 rounded-[6px] border border-[#F2F6F9]/12 bg-[#0E1319] px-2 text-[12px] text-[#F2F6F9]"
+                            >
+                              {versions.map((v) => (
+                                <option key={v.version} value={v.version}>
+                                  v{v.version} ({v.rows_clean} rows)
+                                </option>
+                              ))}
+                            </select>
+                            <span className="text-[12px] text-[#6B7D92]">→</span>
+                            <select
+                              value={toVer}
+                              onChange={(e) => setToVer(Number(e.target.value))}
+                              className="h-8 rounded-[6px] border border-[#F2F6F9]/12 bg-[#0E1319] px-2 text-[12px] text-[#F2F6F9]"
+                            >
+                              {versions.map((v) => (
+                                <option key={v.version} value={v.version}>
+                                  v{v.version} ({v.rows_clean} rows)
+                                </option>
+                              ))}
+                            </select>
+                            <button
+                              type="button"
+                              onClick={handleCompareVersions}
+                              disabled={comparing}
+                              className="h-8 rounded-[6px] bg-[#438BEF] px-3 text-[12px] font-semibold text-white hover:bg-[#438BEF]/90 disabled:opacity-50"
+                            >
+                              {comparing ? "Comparing..." : "Compare Versions"}
+                            </button>
                           </div>
-                        )}
-                        <button
-                          type="submit"
-                          disabled={appending}
-                          className="inline-flex items-center gap-1.5 rounded-[7px] bg-[#D4A359] px-3.5 py-2 text-[12px] font-semibold text-[#0D0E11] hover:bg-[#DFB574] disabled:opacity-50"
-                        >
-                          <Plus className="h-3.5 w-3.5" strokeWidth={1.5} />
-                          {appending ? "Appending" : "Append records"}
-                        </button>
-                      </form>
-                    )}
-                  </motion.div>
-                </AnimatePresence>
+
+                          {comparison && (
+                            <div className="dp-sunken space-y-3 rounded-[8px] p-4 text-[12px]">
+                              <div className="flex flex-wrap gap-4">
+                                <span>
+                                  Row delta:{" "}
+                                  <strong className="font-mono text-[#F2F6F9]">
+                                    {comparison.quality_comparison.row_delta >= 0
+                                      ? "+"
+                                      : ""}
+                                    {comparison.quality_comparison.row_delta}
+                                  </strong>
+                                </span>
+                                <span>
+                                  Quality delta:{" "}
+                                  <strong className="font-mono text-[#F2F6F9]">
+                                    {comparison.quality_comparison.score_delta.toFixed(
+                                      1
+                                    )}
+                                    %
+                                  </strong>
+                                </span>
+                              </div>
+                              {comparison.added_columns.length > 0 && (
+                                <div className="text-[#34D399]">
+                                  + Added columns:{" "}
+                                  {comparison.added_columns.join(", ")}
+                                </div>
+                              )}
+                              {comparison.removed_columns.length > 0 && (
+                                <div className="text-[#F87171]">
+                                  - Removed columns:{" "}
+                                  {comparison.removed_columns.join(", ")}
+                                </div>
+                              )}
+                            </div>
+                          )}
+                        </>
+                      )}
+                    </div>
+                  )}
+
+                  {/* TAB 5: Append Records */}
+                  {activeTab === "append" && (
+                    <form onSubmit={handleAppendRecords} className="space-y-3">
+                      <p className="text-[12px] text-[#9FB0C3]">
+                        Append a JSON array of records directly to{" "}
+                        <code className="font-mono text-[#F2F6F9]">
+                          {selectedDataset}
+                        </code>{" "}
+                        and trigger dataset change events.
+                      </p>
+                      <textarea
+                        rows={6}
+                        value={appendJson}
+                        onChange={(e) => setAppendJson(e.target.value)}
+                        className="w-full rounded-[8px] border border-[#F2F6F9]/12 bg-[#0E1319] p-3 font-mono text-[12px] text-[#F2F6F9] focus:border-[#438BEF] focus:outline-none"
+                      />
+                      {appendMsg && (
+                        <div className="text-[12px] text-[#34D399]">
+                          {appendMsg}
+                        </div>
+                      )}
+                      <button
+                        type="submit"
+                        disabled={appending}
+                        className="inline-flex items-center gap-1.5 rounded-[6px] bg-[#438BEF] px-3.5 py-2 text-[12px] font-semibold text-white hover:bg-[#438BEF]/90 disabled:opacity-50"
+                      >
+                        <Plus className="h-3.5 w-3.5" />
+                        {appending ? "Appending..." : "Append Records"}
+                      </button>
+                    </form>
+                  )}
+                </>
               )}
             </div>
           )}
@@ -1281,6 +1335,283 @@ export function DataWorkspacePage() {
         }}
         onConfirm={handleConfirmDeleteDataset}
       />
+
+      <AnimatePresence>
+        {cleanModalOpen && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            className="fixed inset-0 z-50 flex items-center justify-center bg-[#0D0E11]/80 p-4 backdrop-blur-sm"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="clean-dataset-modal-title"
+            onClick={() => {
+              if (!cleanApplying) setCleanModalOpen(false);
+            }}
+          >
+            <motion.div
+              initial={{ opacity: 0, y: 10, scale: 0.98 }}
+              animate={{ opacity: 1, y: 0, scale: 1 }}
+              exit={{ opacity: 0, y: 10, scale: 0.98 }}
+              transition={transitionFast}
+              onClick={(e) => e.stopPropagation()}
+              className="dp-glass flex max-h-[88vh] w-full max-w-4xl flex-col overflow-hidden rounded-[12px]"
+            >
+              <div className="flex items-center justify-between border-b border-[#F4F1EA]/10 px-5 py-3.5">
+                <div className="flex items-center gap-2">
+                  <Sparkles className="h-4 w-4 text-[#D4A359]" strokeWidth={1.5} />
+                  <h2
+                    id="clean-dataset-modal-title"
+                    className="font-display text-[15px] font-semibold text-[#F4F1EA]"
+                  >
+                    Clean Dataset Preview —{" "}
+                    <span className="font-mono text-[#D4A359]">{selectedDataset}</span>
+                  </h2>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (!cleanApplying) setCleanModalOpen(false);
+                  }}
+                  aria-label="Close clean preview"
+                  className="rounded-[6px] p-1 text-[#B5B0A6] transition-colors hover:bg-[#F4F1EA]/10 hover:text-[#F4F1EA]"
+                >
+                  <X className="h-4 w-4" strokeWidth={1.5} />
+                </button>
+              </div>
+
+              <div className="flex-1 space-y-4 overflow-y-auto p-5">
+                {cleanError && <ErrorBanner message={cleanError} />}
+                <div className="dp-sunken flex flex-wrap gap-x-5 gap-y-2 rounded-[8px] px-3.5 py-2.5 text-[12px]">
+                  {(
+                    [
+                      { key: "drop_duplicates", label: "Remove duplicates" },
+                      { key: "drop_negative_values", label: "Remove negative values" },
+                      { key: "drop_invalid_dates", label: "Remove invalid/future dates" },
+                      { key: "drop_missing_critical", label: "Remove rows with missing metrics" },
+                    ] as Array<{ key: keyof CleanOptions; label: string }>
+                  ).map((opt) => (
+                    <label
+                      key={opt.key}
+                      className="inline-flex cursor-pointer items-center gap-2 text-[#F4F1EA]"
+                    >
+                      <input
+                        type="checkbox"
+                        checked={Boolean(cleanOptions[opt.key])}
+                        disabled={cleanPreviewLoading || cleanApplying}
+                        onChange={() => handleToggleCleanOption(opt.key)}
+                        className="h-3.5 w-3.5 accent-[#D4A359]"
+                      />
+                      <span>{opt.label}</span>
+                    </label>
+                  ))}
+                </div>
+                {cleanPreviewLoading ? (
+                  <LoadingSkeleton rows={6} />
+                ) : cleanPreview ? (
+                  <>
+                    <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
+                      <div className="dp-sunken rounded-[8px] p-3">
+                        <div className="text-[11px] uppercase tracking-wider text-[#B5B0A6]">
+                          Rows (Before → After)
+                        </div>
+                        <div className="mt-1 font-mono text-[16px] font-semibold text-[#F4F1EA]">
+                          {cleanPreview.rows_before.toLocaleString()} →{" "}
+                          <span className="text-[#4CA87A]">
+                            {cleanPreview.rows_after.toLocaleString()}
+                          </span>
+                        </div>
+                      </div>
+                      <div className="dp-sunken rounded-[8px] p-3">
+                        <div className="text-[11px] uppercase tracking-wider text-[#B5B0A6]">
+                          Columns (Before → After)
+                        </div>
+                        <div className="mt-1 font-mono text-[16px] font-semibold text-[#F4F1EA]">
+                          {cleanPreview.columns_before.length} →{" "}
+                          <span className="text-[#4CA87A]">
+                            {cleanPreview.columns_after.length}
+                          </span>
+                        </div>
+                      </div>
+                      <div className="dp-sunken rounded-[8px] p-3">
+                        <div className="text-[11px] uppercase tracking-wider text-[#B5B0A6]">
+                          Cells Cleaned / Steps
+                        </div>
+                        <div className="mt-1 font-mono text-[16px] font-semibold text-[#D4A359]">
+                          {(cleanPreview.cells_changed ?? 0).toLocaleString()} cells ·{" "}
+                          {cleanPreview.transformations.length} steps
+                        </div>
+                      </div>
+                    </div>
+
+                    {cleanPreview.has_changes === false &&
+                      cleanPreview.transformations.length === 0 && (
+                        <div className="rounded-[8px] border border-[#4CA87A]/30 bg-[#4CA87A]/10 px-3.5 py-2.5 text-[12px] text-[#8DE0B4]">
+                          No dirty rows or formatting issues detected. Dataset is already clean.
+                        </div>
+                      )}
+
+                    {cleanPreview.warnings.length > 0 && (
+                      <div className="rounded-[8px] border border-[#D4A359]/30 bg-[#D4A359]/10 px-3.5 py-2.5 text-[12px] text-[#E9C482]">
+                        {cleanPreview.warnings.map((w, idx) => (
+                          <div key={idx}>{w}</div>
+                        ))}
+                      </div>
+                    )}
+
+                    <div>
+                      <div className="mb-2 text-[12px] font-semibold uppercase tracking-wider text-[#B5B0A6]">
+                        Proposed Transformations
+                      </div>
+                      {cleanPreview.transformations.length === 0 ? (
+                        <div className="dp-sunken rounded-[8px] px-3.5 py-2.5 text-[12px] text-[#B5B0A6]">
+                          No structural transformations required.
+                        </div>
+                      ) : (
+                        <div className="space-y-1.5">
+                          {cleanPreview.transformations.map((step, i) => (
+                            <div
+                              key={i}
+                              className="dp-sunken flex flex-wrap items-center justify-between gap-2 rounded-[8px] px-3.5 py-2 text-[12px]"
+                            >
+                              <div>
+                                <span className="font-mono font-semibold text-[#D4A359]">
+                                  {step.step}
+                                </span>
+                                <span className="mx-2 text-[#7C7870]">·</span>
+                                <span className="text-[#F4F1EA]">{step.action}</span>
+                              </div>
+                              <div className="font-mono text-[11px] text-[#B5B0A6]">
+                                {step.rows_before} → {step.rows_after} rows ·{" "}
+                                {step.columns_affected} cols
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+
+                    <div>
+                      <div className="mb-2 flex items-center justify-between">
+                        <span className="text-[12px] font-semibold uppercase tracking-wider text-[#B5B0A6]">
+                          Row Preview
+                        </span>
+                        <div className="flex gap-1 rounded-[6px] border border-[#F4F1EA]/10 bg-[#0A0B0E] p-0.5">
+                          <button
+                            type="button"
+                            onClick={() => setCleanPreviewTab("after")}
+                            className={`rounded-[5px] px-2.5 py-1 text-[11px] font-medium transition-colors ${cleanPreviewTab === "after"
+                              ? "bg-[#D4A359] text-[#0D0E11]"
+                              : "text-[#B5B0A6] hover:text-[#F4F1EA]"
+                              }`}
+                          >
+                            After Cleaning
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setCleanPreviewTab("before")}
+                            className={`rounded-[5px] px-2.5 py-1 text-[11px] font-medium transition-colors ${cleanPreviewTab === "before"
+                              ? "bg-[#D4A359] text-[#0D0E11]"
+                              : "text-[#B5B0A6] hover:text-[#F4F1EA]"
+                              }`}
+                          >
+                            Before Cleaning
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setCleanPreviewTab("removed")}
+                            className={`rounded-[5px] px-2.5 py-1 text-[11px] font-medium transition-colors ${cleanPreviewTab === "removed"
+                              ? "bg-[#D4A359] text-[#0D0E11]"
+                              : "text-[#B5B0A6] hover:text-[#F4F1EA]"
+                              }`}
+                          >
+                            Removed Rows ({cleanPreview.removed_rows?.length ?? 0})
+                          </button>
+                        </div>
+                      </div>
+                      <DataTable
+                        rows={
+                          cleanPreviewTab === "after"
+                            ? cleanPreview.after_preview
+                            : cleanPreviewTab === "before"
+                              ? cleanPreview.before_preview
+                              : cleanPreview.removed_rows ?? []
+                        }
+                        columns={
+                          cleanPreviewTab === "after"
+                            ? cleanPreview.columns_after
+                            : cleanPreviewTab === "before"
+                              ? cleanPreview.columns_before
+                              : Array.from(
+                                new Set(
+                                  (cleanPreview.removed_rows ?? []).flatMap(
+                                    (row) => Object.keys(row)
+                                  )
+                                )
+                              )
+                        }
+                        pageSize={8}
+                        compact
+                        emptyMessage="No rows were removed with the selected cleaning options."
+                      />
+                    </div>
+                  </>
+                ) : null}
+              </div>
+
+              <div className="flex items-center justify-end gap-2 border-t border-[#F4F1EA]/10 px-5 py-3">
+                <button
+                  type="button"
+                  disabled={cleanApplying}
+                  onClick={() => setCleanModalOpen(false)}
+                  className="h-8 rounded-[6px] border border-[#F4F1EA]/12 bg-[#14161A] px-3 text-[12px] font-medium text-[#B5B0A6] transition-colors hover:bg-[#1C1F25] hover:text-[#F4F1EA] disabled:opacity-50"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={
+                    cleanPreviewLoading ||
+                    cleanApplying ||
+                    !cleanPreview ||
+                    (cleanPreview.has_changes === false &&
+                      cleanPreview.transformations.length === 0)
+                  }
+                  onClick={handleApplyCleaning}
+                  className="inline-flex h-8 items-center gap-1.5 rounded-[6px] bg-[#D4A359] px-3.5 text-[12px] font-semibold text-[#0D0E11] transition-colors hover:bg-[#DFB574] disabled:opacity-50"
+                >
+                  <Check className="h-3.5 w-3.5" strokeWidth={2} />
+                  {cleanApplying ? "Applying..." : "Apply Cleaning"}
+                </button>
+              </div>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      <AnimatePresence>
+        {cleanToast && (
+          <motion.div
+            initial={{ opacity: 0, y: 12 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: 12 }}
+            className="fixed bottom-5 right-5 z-50 flex items-center gap-2.5 rounded-[8px] border border-[#4CA87A]/40 bg-[#14161A] px-4 py-2.5 text-[12px] font-medium text-[#F4F1EA] shadow-xl"
+            role="status"
+          >
+            <Check className="h-4 w-4 text-[#4CA87A]" strokeWidth={2} />
+            <span>{cleanToast}</span>
+            <button
+              type="button"
+              onClick={() => setCleanToast(null)}
+              aria-label="Dismiss notification"
+              className="ml-1 text-[#B5B0A6] hover:text-[#F4F1EA]"
+            >
+              <X className="h-3.5 w-3.5" strokeWidth={1.5} />
+            </button>
+          </motion.div>
+        )}
+      </AnimatePresence>
     </div>
   );
 }

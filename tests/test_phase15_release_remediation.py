@@ -74,7 +74,7 @@ def test_docker_compose_config_ports_and_datapilot_env():
         ports = services[svc]["ports"]
         assert all(str(p).startswith("127.0.0.1:") for p in ports), f"{svc} has non-localhost port: {ports}"
     assert "8000:8000" in services["api"]["ports"]
-    assert "8501:8501" in services["frontend"]["ports"]
+    assert "3000:80" in services["frontend"]["ports"]
 
 
 def test_deployment_security_rejects_weak_identical_and_missing_credentials_and_fails_startup(tmp_path, monkeypatch):

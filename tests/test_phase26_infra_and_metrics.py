@@ -43,7 +43,7 @@ def test_compose_restart_policies_healthchecks_and_dependencies() -> None:
     assert "redis-cli" in " ".join(services["redis"]["healthcheck"]["test"])
 
     assert "healthcheck" in services["frontend"]
-    assert "8501/_stcore/health" in " ".join(services["frontend"]["healthcheck"]["test"])
+    assert "http://127.0.0.1:80/" in " ".join(services["frontend"]["healthcheck"]["test"])
 
     api_deps = services["api"]["depends_on"]
     assert api_deps["neo4j"]["condition"] == "service_healthy"

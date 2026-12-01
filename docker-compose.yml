@@ -3,6 +3,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
+      target: api
     restart: unless-stopped
     command: uvicorn app.api.main:app --host 0.0.0.0 --port 8000
     env_file:
@@ -39,25 +40,18 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
+      target: frontend
     restart: unless-stopped
-    command: streamlit run app/frontend/streamlit_app.py --server.address 0.0.0.0 --server.port 8501
-    env_file:
-      - path: .env
-        required: false
-    environment:
-      PYTHONPATH: /app
-      API_URL: http://api:8000
-      PUBLIC_API_URL: ${PUBLIC_API_URL:-http://localhost:8000}
     ports:
-      - "8501:8501"
+      - "3000:80"
     depends_on:
       api:
         condition: service_healthy
     healthcheck:
-      test: [ "CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8501/_stcore/health', timeout=3)" ]
+      test: [ "CMD", "wget", "-qO-", "http://127.0.0.1:80/" ]
       interval: 15s
       timeout: 5s
-      retries: 5
+      retries: 3
 
   neo4j:
     image: neo4j:5.26-community
@@ -103,7 +97,9 @@ services:
         required: false
     environment:
       N8N_SECURE_COOKIE: ${N8N_SECURE_COOKIE:-false}
-      N8N_BASIC_AUTH_ACTIVE: "false"
+      N8N_BASIC_AUTH_ACTIVE: "true"
+      N8N_BASIC_AUTH_USER: ${N8N_BASIC_AUTH_USER:-datapilot}
+      N8N_BASIC_AUTH_PASSWORD: ${N8N_BASIC_AUTH_PASSWORD:-change-me-in-production}
       N8N_WEBHOOK_SECRET: ${N8N_WEBHOOK_SECRET:-}
     entrypoint: [ "tini", "--", "/bin/sh", "/provision/provision.sh" ]
     volumes:
@@ -131,7 +127,7 @@ services:
       - ./infra/grafana/provisioning:/etc/grafana/provisioning:ro
       - ./infra/grafana/dashboards:/var/lib/grafana/dashboards:ro
     ports:
-      - "127.0.0.1:3000:3000"
+      - "127.0.0.1:3001:3000"
     depends_on:
       - prometheus
 

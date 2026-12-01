@@ -1,6 +1,9 @@
 import type {
   ActivityEvent,
   AnalysisHistoryItem,
+  ApplyCleanResponse,
+  CleanOptions,
+  CleanPreviewResponse,
   DatasetReport,
   DatasetSummary,
   DatasetVersion,
@@ -189,6 +192,24 @@ export const api = {
   listComparisons: (name: string, limit = 20) =>
     request<VersionComparison[]>(
       `/datasets/${encodeURIComponent(name)}/comparisons?limit=${limit}`
+    ),
+
+  previewCleanDataset: (name: string, options?: CleanOptions) =>
+    request<CleanPreviewResponse>(
+      `/datasets/${encodeURIComponent(name)}/clean/preview`,
+      {
+        method: "POST",
+        body: options ? JSON.stringify(options) : undefined,
+      }
+    ),
+
+  applyCleanDataset: (name: string, options?: CleanOptions) =>
+    request<ApplyCleanResponse>(
+      `/datasets/${encodeURIComponent(name)}/clean`,
+      {
+        method: "POST",
+        body: options ? JSON.stringify(options) : undefined,
+      }
     ),
 
   // Upload & Preview & Jobs
@@ -434,7 +455,20 @@ export const api = {
 
 export function buildWebSocketUrl(): string {
   const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-  const { apiKey } = getStoredKeys();
-  const qs = apiKey ? `?api_key=${encodeURIComponent(apiKey)}` : "";
-  return `${proto}//${window.location.host}/ws/events${qs}`;
+  return `${proto}//${window.location.host}/ws/events`;
+}
+
+export async function buildAuthenticatedWebSocketUrl(): Promise<string> {
+  const baseUrl = buildWebSocketUrl();
+  try {
+    const res = await request<{ ws_token: string; expires_in: number }>("/ws-token", {
+      method: "POST",
+    });
+    if (res?.ws_token) {
+      return `${baseUrl}?ws_token=${encodeURIComponent(res.ws_token)}`;
+    }
+  } catch {
+    // Fall back to base URL if backend auth is disabled or /ws-token is unavailable
+  }
+  return baseUrl;
 }

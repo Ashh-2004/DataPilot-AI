@@ -121,3 +121,86 @@ def test_sanitize_table_name():
     
     existing = ["sales_data", "sales_data_2"]
     assert sanitize_table_name("Sales Data.csv", existing) == "sales_data_3"
+
+
+def test_clean_mock_orders_preview_and_apply_endpoints(tmp_path, monkeypatch):
+    """Verify POST /datasets/mock_orders/clean/preview and /clean deduplicate, trim, normalize casing, and version."""
+    import duckdb
+    from fastapi.testclient import TestClient
+    import app.api.main as main_mod
+
+    db_path = str(tmp_path / "clean_orders.duckdb")
+    monkeypatch.setenv("DUCKDB_PATH", db_path)
+    monkeypatch.setenv("DATAPILOT_API_KEY", "")
+
+    mock_df = pd.DataFrame([
+        {"order_id": "ord_101", "region": " west ", "payment_method": "UPI", "quantity": 1, "revenue": 100.0, "order_date": "2025-01-15"},
+        {"order_id": "ord_101", "region": "West", "payment_method": "upi", "quantity": 1, "revenue": 100.0, "order_date": "2025-01-15"},
+        {"order_id": "ord_102", "region": "South", "payment_method": "Card", "quantity": -3, "revenue": -45000.0, "order_date": "2025-01-16"},
+        {"order_id": "ord_103", "region": "east", "payment_method": "UPI", "quantity": 2, "revenue": None, "order_date": "2025-01-17"},
+        {"order_id": "ord_104", "region": " South ", "payment_method": " UPI ", "quantity": 2, "revenue": 300.0, "order_date": "2025-01-18"},
+        {"order_id": "ord_105", "region": "west", "payment_method": "Card", "quantity": 1, "revenue": 250.0, "order_date": "2029-09-01"},
+    ])
+
+    with TestClient(main_mod.app) as client:
+        with duckdb.connect(db_path) as conn:
+            conn.register("_mock_df", mock_df)
+            conn.execute('CREATE TABLE "mock_orders" AS SELECT * FROM _mock_df')
+
+        # 1. Dry-run preview
+        prev_res = client.post("/datasets/mock_orders/clean/preview")
+        assert prev_res.status_code == 200
+        prev = prev_res.json()
+        assert prev["dry_run"] is True
+        assert prev["rows_before"] == 6
+        assert prev["rows_after"] == 2
+        assert prev["has_changes"] is True
+        assert prev["drop_duplicates"] is True
+        assert prev["drop_negative_values"] is True
+        assert prev["drop_invalid_dates"] is True
+        assert prev["drop_missing_critical"] is True
+        assert prev["before_preview"] != prev["after_preview"]
+        assert {row["order_id"] for row in prev["after_preview"]} == {"ord_101", "ord_104"}
+        assert prev["after_preview"][1]["region"] == "south"
+        assert prev["after_preview"][1]["payment_method"] == "upi"
+        assert len(prev["transformations"]) >= 2
+        removed = {row["order_id"]: row["removal_reason"] for row in prev["removed_rows"]}
+        assert "Duplicate order_id" in removed["ord_101"]
+        assert "Negative quantity/revenue" == removed["ord_102"]
+        assert "Missing revenue" == removed["ord_103"]
+        assert "Future/invalid order_date" == removed["ord_105"]
+
+        # 2. Apply cleaning + versioning
+        apply_res = client.post("/datasets/mock_orders/clean")
+        assert apply_res.status_code == 200
+        applied = apply_res.json()
+        assert applied["rows_before"] == 6
+        assert applied["rows_after"] == 2
+        assert len(applied["removed_rows"]) == 4
+        assert applied["version"] >= 1
+
+        # Verify persisted table has 2 clean rows
+        with duckdb.connect(db_path) as conn:
+            rows = conn.execute('SELECT order_id, region, payment_method, quantity, revenue FROM "mock_orders"').fetchall()
+        assert len(rows) == 2
+        assert rows[1][1] == "south"
+        assert rows[1][2] == "upi"
+        assert all(row[3] >= 0 and row[4] >= 0 for row in rows)
+
+
+def test_clean_mock_customers_removes_invalid_dates_and_trims_city():
+    """Keep valid customers, drop invalid dates, and trim categorical whitespace."""
+    customers = pd.DataFrame([
+        {"customer_id": "c001", "city": "  mumbai ", "created_at": "2025-01-01"},
+        {"customer_id": "c002", "city": "Delhi", "created_at": "2025-01-02"},
+        {"customer_id": "c003", "city": "Pune", "created_at": "invalid-date"},
+        {"customer_id": "c004", "city": "Chennai", "created_at": "2025-01-04"},
+    ])
+
+    result = clean_dataset(customers, "mock_customers")
+
+    assert len(result.cleaned_df) == 3
+    assert "c003" not in set(result.cleaned_df["customer_id"])
+    assert result.cleaned_df.loc[result.cleaned_df["customer_id"] == "c001", "city"].iloc[0] == "mumbai"
+    removed = {row["customer_id"]: row["removal_reason"] for row in result.report["removed_rows"]}
+    assert removed["c003"] == "Future/invalid created_at"
