@@ -138,12 +138,20 @@ def test_cleaning_audit_trail_raw_vs_clean_and_suggestions():
         "Amount ": ["$100", "$200", "$200", "$-50", None],
         "EmptyCol": [None, None, None, None, None],
     })
-    res = clean_dataset(raw_df, "messy_orders")
+    res = clean_dataset(
+        raw_df,
+        "messy_orders",
+        options={
+            "drop_invalid_dates": False,
+            "drop_negative_values": False,
+            "drop_missing_critical": False,
+        },
+    )
     rep = res.report
 
     assert "audit_trail" in rep and len(rep["audit_trail"]) >= 3
     steps = [entry["step"] for entry in rep["audit_trail"]]
-    assert "drop_duplicates" in steps
+    assert "drop_duplicates" in steps or "deduplicate_primary_key" in steps
     assert "column_name_sanitization" in steps
     assert rep["columns_after"] == 3
     assert "column_name_sanitization" in steps

@@ -429,7 +429,8 @@ def time_trend_analysis(
     freq = "W" if span_days < 90 else "ME"
     freq_label = "Weekly" if freq == "W" else "Monthly"
 
-    t_df["period"] = t_df[date_col].dt.to_period("W" if freq == "W" else "M").astype(str)
+    dt_series = t_df[date_col].dt.tz_localize(None) if getattr(t_df[date_col].dt, "tz", None) is not None else t_df[date_col]
+    t_df["period"] = dt_series.dt.to_period("W" if freq == "W" else "M").astype(str)
 
     val_col = (classification.get("value_columns") or num_cols or [None])[0]
 
@@ -647,7 +648,8 @@ def cohort_retention(
             skip_reason="Invalid dates.",
         )
 
-    c_df["cohort"] = c_df[date_col].dt.to_period("M").astype(str)
+    dt_series = c_df[date_col].dt.tz_localize(None) if getattr(c_df[date_col].dt, "tz", None) is not None else c_df[date_col]
+    c_df["cohort"] = dt_series.dt.to_period("M").astype(str)
     cohort_sizes = c_df.groupby("cohort")[id_col].nunique().reset_index()
     cohort_sizes.columns = ["Signup Cohort", "Initial Entities"]
 

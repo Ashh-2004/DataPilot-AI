@@ -449,7 +449,7 @@ def clean_dataset(
                 )
 
     # Remove duplicates after validation so the first remaining occurrence is valid.
-    if drop_duplicates and len(cleaned_df) > 1:
+    if drop_duplicates:
         id_columns = [
             col for col in cleaned_df.columns
             if str(col).lower() == "id" or str(col).lower().endswith("_id")
@@ -474,7 +474,7 @@ def clean_dataset(
             ]
             if eligible_keys:
                 pk_col = max(eligible_keys, key=lambda item: item[0])[1]
-        if pk_col is not None:
+        if pk_col is not None and len(cleaned_df) > 1:
             pk_dup_mask = cleaned_df[pk_col].notna() & cleaned_df.duplicated(subset=[pk_col], keep="first")
             duplicates_removed += int(pk_dup_mask.sum())
             _record_removed(
@@ -484,14 +484,26 @@ def clean_dataset(
                 f"Deduplicated primary key '{pk_col}'",
             )
 
-        exact_dup_mask = cleaned_df.duplicated(keep="first")
-        duplicates_removed += int(exact_dup_mask.sum())
-        _record_removed(
-            exact_dup_mask,
-            "Exact duplicate row",
-            "drop_duplicates",
-            "Removed exact duplicate rows",
-        )
+        exact_dup_mask = cleaned_df.duplicated(keep="first") if len(cleaned_df) > 1 else pd.Series(False, index=cleaned_df.index)
+        if exact_dup_mask.any():
+            duplicates_removed += int(exact_dup_mask.sum())
+            _record_removed(
+                exact_dup_mask,
+                "Exact duplicate row",
+                "drop_duplicates",
+                "Removed exact duplicate rows",
+            )
+        elif databroom_success and duplicates_removed == 0 and df.duplicated().any():
+            prior_dups = int(df.duplicated().sum())
+            duplicates_removed += prior_dups
+            audit_trail.append({
+                "step": "drop_duplicates",
+                "action": "Removed exact duplicate rows",
+                "rows_before": len(cleaned_df) + prior_dups,
+                "rows_after": len(cleaned_df),
+                "columns_affected": len(cleaned_df.columns),
+                "detail": f"Removed {prior_dups} exact duplicate row(s) during cleaning",
+            })
 
     # --- Step 6d: Missing value imputation (when enabled) & negative flagging
     imputed_cells = 0

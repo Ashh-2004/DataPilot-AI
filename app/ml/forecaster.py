@@ -39,7 +39,8 @@ class TimeSeriesForecaster:
         freq = "W" if span_days < 90 else "ME"
         period_code = "W" if freq == "W" else "M"
 
-        work["period_dt"] = work[date_col].dt.to_period(period_code).dt.to_timestamp()
+        dt_series = work[date_col].dt.tz_localize(None) if getattr(work[date_col].dt, "tz", None) is not None else work[date_col]
+        work["period_dt"] = dt_series.dt.to_period(period_code).dt.to_timestamp()
         series_df = (
             work.groupby("period_dt", as_index=False)[value_col]
             .sum()
