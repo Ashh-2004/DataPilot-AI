@@ -569,29 +569,6 @@ export function AskDataPage() {
                           </div>
                         )}
 
-                        {/* Ambiguity Warnings */}
-                        {res.ambiguity_warnings &&
-                          res.ambiguity_warnings.length > 0 && (
-                            <div className="rounded-[8px] border border-[#FBBF24]/25 bg-[#FBBF24]/[0.08] px-3.5 py-2 text-[12px] text-[#FBBF24]">
-                              {res.ambiguity_warnings.map((w, i) => (
-                                <div key={i} className="flex items-center gap-2">
-                                  <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
-                                  <span>{w}</span>
-                                </div>
-                                <pre className="overflow-x-auto p-3 font-mono text-[12px] leading-relaxed text-[#E8C991]">
-                                  {res.final_sql}
-                                </pre>
-                                {
-                                  res.sql_explanation && (
-                                    <div className="border-t border-[#F4F1EA]/[0.06] bg-[#14161A]/60 px-3 py-2 text-[12px] text-[#B5B0A6]">
-                                      {res.sql_explanation}
-                                    </div>
-                                  )
-                                }
-                              </motion.div>
-                          )}
-                      </AnimatePresence>
-
                           {res.ambiguity_warnings &&
                       res.ambiguity_warnings.length > 0 && (
                         <div className="rounded-[8px] border border-[#D49A45]/25 bg-[#D49A45]/[0.08] px-3.5 py-2 text-[12px] text-[#D49A45]">
