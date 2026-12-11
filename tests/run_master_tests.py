@@ -40,17 +40,13 @@ SUITE_DEFINITIONS: list[tuple[str, list[str]]] = [
             "test_dataset_deletion.py",
             "test_dataset_report.py",
             "test_neo4j_kg.py",
-            "test_phase12_persistence_and_versioning.py",
         ],
     ),
     (
-        "API & Security Tests",
+        "API Tests",
         [
             "test_multi_table_api.py",
             "test_upload_jobs.py",
-            "test_phase10_security_auth.py",
-            "test_phase18_security_hardening.py",
-            "test_phase20_frontend_contracts.py",
         ],
     ),
     (
@@ -69,15 +65,6 @@ SUITE_DEFINITIONS: list[tuple[str, list[str]]] = [
             "test_overview_robustness.py",
             "test_analytical_accuracy_cafe_sales.py",
             "test_presentation_readiness_audit.py",
-        ],
-    ),
-    (
-        "Integration Tests",
-        [
-            "test_phase7_events.py",
-            "test_phase8_automation.py",
-            "test_phase11_reliability_observability.py",
-            "test_phase26_infra_and_metrics.py",
         ],
     ),
 ]

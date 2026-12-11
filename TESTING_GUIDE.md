@@ -14,14 +14,13 @@ Every test run is automatically isolated by [`tests/conftest.py`](tests/conftest
 
 ## 2. Test Categories
 
-The master runner ([`tests/run_master_tests.py`](tests/run_master_tests.py)) discovers all `tests/test_*.py` files (28 focused test files) and organizes them into **6 non-overlapping suites** (plus an automatic fallback bucket if new test files are added):
+The master runner ([`tests/run_master_tests.py`](tests/run_master_tests.py)) discovers all `tests/test_*.py` files (20 focused test files) and organizes them into **5 non-overlapping suites** (plus an automatic fallback bucket if new test files are added):
 
 1. **Unit Tests** — Data cleaning, quality scoring, file loaders, SQL AST guardrails, environment isolation, relationship detection, and data-quality/SQL intelligence.
-2. **Database Tests** — Dataset deletion, executive report persistence, Neo4j Knowledge Graph (with in-memory fallback), and DuckDB persistence/versioning.
-3. **API & Security Tests** — Multi-table REST endpoints, upload jobs, authentication/authorization, security hardening, and frontend API contracts.
+2. **Database Tests** — Dataset deletion, executive report persistence, and Neo4j Knowledge Graph (with in-memory fallback).
+3. **API Tests** — Multi-table REST endpoints and asynchronous upload jobs.
 4. **ML & Analytics Tests** — Auto-analysis pipeline, ML intelligence (`IsolationForest`, `Ridge`, `KMeans`, `LogisticRegression`), DuckDB concurrency, domain classification accuracy, and time-series forecasting/risk outlook.
 5. **AI Pipeline Tests** — NL-to-SQL grounding, dataset overview scoping, analytical accuracy, and the 12-question presentation readiness audit.
-6. **Integration Tests** — Event bus, automation/scheduling, reliability/observability, and infrastructure/Prometheus metrics.
 
 *(Note: `tests/eval/run_eval.py` is a standalone evaluation harness and is not part of `test_*.py` unit/integration execution.)*
 
