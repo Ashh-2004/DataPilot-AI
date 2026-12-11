@@ -54,6 +54,8 @@ class AnalyzerAgent:
             "formatting_check",
             "conversational",
             "visualization_advice",
+            "explain_sql",
+            "explain_forecast",
             "anomaly_explanation",
             "ml_recommendations",
             "out_of_scope",
@@ -120,7 +122,29 @@ class AnalyzerAgent:
                 "anomaly_result": {},
             }
         results_df = pd.DataFrame(results)
-        if plan.get("intent") in ("table_preview", "dataset_overview", "conversational", "visualization_advice"):
+        is_agg_check = bool(
+            state.get("is_aggregated")
+            or plan.get("is_aggregated")
+            or plan.get("intent") in (
+                "table_preview",
+                "dataset_overview",
+                "conversational",
+                "visualization_advice",
+                "explain_sql",
+                "explain_forecast",
+                "descriptive_stats",
+                "ranking_top_bottom",
+                "ranking_top_n",
+                "ranking_bottom_n",
+                "categorical_grouping",
+                "comparison",
+                "time_comparison",
+                "multi_insight",
+                "forecast_and_risk",
+                "segment_attention",
+            )
+        )
+        if is_agg_check:
             anomaly_result = self.anomaly_detector._empty_result()
         else:
             anomaly_result = self.anomaly_detector.detect(results_df)
@@ -153,19 +177,136 @@ class AnalyzerAgent:
             state.get("plan", {}).get("intent") == "dataset_overview"
             or PlannerAgent._is_overview_question(state.get("question", ""))
         )
-        if is_overview and (not overview or not overview.get("tables")):
-            profile, classification, sample = PlannerAgent._load_cached_metadata()
-            if profile or classification:
-                overview = {
-                    "tables": overview.get("tables", []),
-                    "profile": profile or {},
-                    "classification": classification or {},
-                    "sample": sample or [],
-                }
+        if is_overview:
+            plan_tables = [str(t).lower() for t in plan.get("tables", []) if t]
+            if plan_tables and overview and overview.get("tables"):
+                filtered_tables = [
+                    t for t in overview["tables"]
+                    if str(t.get("name", "")).lower() in plan_tables
+                ]
+                if filtered_tables:
+                    overview = {**overview, "tables": filtered_tables}
+            if not overview or not overview.get("tables"):
+                profile, classification, sample = PlannerAgent._load_cached_metadata(
+                    table_name=plan.get("tables", [None])[0] if plan.get("tables") else None,
+                    allow_global_fallback=not bool(plan.get("tables")),
+                )
+                if profile or classification:
+                    overview = {
+                        "tables": overview.get("tables", []),
+                        "profile": profile or {},
+                        "classification": classification or {},
+                        "sample": sample or [],
+                    }
 
         sql_explanation = self._explain_sql(state.get("final_sql"))
         intent = plan.get("intent", "")
-        if intent in ("table_preview", "aggregation") and results and len(results) <= 50 and not is_overview:
+        if intent == "forecast_and_risk" and results and not is_overview:
+            f_analysis = self._build_forecast_risk_analysis(
+                results=results,
+                forecast_result=state.get("forecast_result") or {},
+                segment_risks=state.get("segment_risks") or [],
+                table_name=(plan.get("tables") or ["dataset"])[0],
+                forecast_meta=plan.get("forecast_meta") or {},
+            )
+            return {
+                "answer": f_analysis["answer"],
+                "insight": f_analysis["answer"],
+                "key_insights": f_analysis["key_insights"],
+                "limitations": list(dict.fromkeys(list(state.get("limitations", [])) + f_analysis["limitations"])),
+                "recommendations": f_analysis["recommendations"],
+                "follow_up_questions": f_analysis["follow_up_questions"],
+                "chart": self._chart_spec(results, state.get("columns", []), question=state.get("question", "")),
+                "anomaly": False,
+                "anomaly_details": [],
+                "sql_explanation": sql_explanation,
+            }
+        if intent == "segment_attention" and results and not is_overview:
+            seg_analysis = self._build_segment_attention_analysis(
+                results=results,
+                table_name=(plan.get("tables") or ["dataset"])[0],
+            )
+            return {
+                "answer": seg_analysis["answer"],
+                "insight": seg_analysis["answer"],
+                "key_insights": seg_analysis["key_insights"],
+                "limitations": list(state.get("limitations", [])),
+                "recommendations": seg_analysis["recommendations"],
+                "follow_up_questions": seg_analysis["follow_up_questions"],
+                "chart": None,
+                "anomaly": False,
+                "anomaly_details": [],
+                "sql_explanation": sql_explanation,
+            }
+        if intent == "descriptive_stats" and results and not is_overview:
+            stats_analysis = self._build_descriptive_stats_analysis(
+                results=results,
+                table_name=(plan.get("tables") or ["dataset"])[0],
+                sql_explanation=sql_explanation,
+            )
+            return {
+                "answer": stats_analysis["answer"],
+                "insight": stats_analysis["answer"],
+                "key_insights": stats_analysis["key_insights"],
+                "limitations": list(state.get("limitations", [])),
+                "recommendations": stats_analysis["recommendations"],
+                "follow_up_questions": stats_analysis["follow_up_questions"],
+                "chart": None,
+                "anomaly": False,
+                "anomaly_details": [],
+                "sql_explanation": sql_explanation,
+            }
+        if intent == "multi_insight" and results and not is_overview:
+            multi_analysis = self._build_multi_insight_analysis(
+                results=results,
+                table_name=(plan.get("tables") or ["dataset"])[0],
+                sql_explanation=sql_explanation,
+            )
+            return {
+                "answer": multi_analysis["answer"],
+                "insight": multi_analysis["answer"],
+                "key_insights": multi_analysis["key_insights"],
+                "limitations": list(state.get("limitations", [])),
+                "recommendations": multi_analysis["recommendations"],
+                "follow_up_questions": multi_analysis["follow_up_questions"],
+                "chart": None,
+                "anomaly": False,
+                "anomaly_details": [],
+                "sql_explanation": sql_explanation,
+            }
+        if intent == "anomaly_check" and results and not is_overview:
+            anom_analysis = self._build_anomaly_check_analysis(
+                results=results,
+                table_name=(plan.get("tables") or ["dataset"])[0],
+                sql_explanation=sql_explanation,
+            )
+            return {
+                "answer": anom_analysis["answer"],
+                "insight": anom_analysis["answer"],
+                "key_insights": anom_analysis["key_insights"],
+                "limitations": list(state.get("limitations", [])),
+                "recommendations": anom_analysis["recommendations"],
+                "follow_up_questions": anom_analysis["follow_up_questions"],
+                "chart": None,
+                "anomaly": bool(results),
+                "anomaly_details": anom_analysis["anomaly_details"],
+                "sql_explanation": sql_explanation,
+            }
+        if (
+            intent in (
+                "table_preview",
+                "aggregation",
+                "ranking_top_n",
+                "ranking_bottom_n",
+                "ranking_top_bottom",
+                "categorical_grouping",
+                "comparison",
+                "time_comparison",
+            )
+            and results
+            and len(results) <= 100
+            and not is_overview
+        ):
             det_analysis = self._build_deterministic_retrieval_analysis(
                 question=state.get("question", ""),
                 results=results,
@@ -340,6 +481,399 @@ class AnalyzerAgent:
                 }
         profile["numeric_summary"] = numeric
         return profile
+
+    @staticmethod
+    def _build_forecast_risk_analysis(
+        results: list[dict[str, Any]],
+        forecast_result: dict[str, Any],
+        segment_risks: list[dict[str, Any]],
+        table_name: str,
+        forecast_meta: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Build 6-section forecast, uncertainty, risk outlook, and segment-attention report."""
+        periods = [str(r.get("period", ""))[:10] for r in results if r.get("period") is not None]
+        totals = [float(r["total_value"]) for r in results if r.get("total_value") is not None]
+        tx_counts = [int(r["transaction_count"]) for r in results if r.get("transaction_count") is not None]
+        target_col = forecast_meta.get("value_col") or "total_value"
+
+        start_p = periods[0] if periods else "N/A"
+        end_p = periods[-1] if periods else "N/A"
+        sum_rev = sum(totals)
+        sum_tx = sum(tx_counts)
+        avg_monthly_rev = sum_rev / len(totals) if totals else 0.0
+        avg_monthly_tx = sum_tx / len(tx_counts) if tx_counts else 0.0
+
+        lines = [
+            f"### 1. Historical Performance Summary (`{table_name}` — `{target_col}`)",
+            f"- **Observed Historical Window**: `{start_p}` to `{end_p}` ({len(results)} monthly periods). *Note: Projections below are extrapolated from this historical period, not live current performance.*",
+            f"- **Historical Totals**: {sum_rev:,.2f} total `{target_col}` across {sum_tx:,} transactions (monthly average: {avg_monthly_rev:,.2f} across ~{avg_monthly_tx:,.0f} transactions/month).",
+        ]
+        if len(totals) >= 2:
+            half = len(totals) // 2
+            early_avg = sum(totals[:half]) / half
+            late_avg = sum(totals[half:]) / (len(totals) - half)
+            pct = ((late_avg - early_avg) / early_avg * 100.0) if early_avg else 0.0
+            lines.append(f"- **Half-over-Half Trend**: Early half averaged {early_avg:,.2f}/month vs. recent half {late_avg:,.2f}/month ({pct:+.1f}%).")
+
+        insights: list[str] = [
+            f"Historical baseline ({start_p} to {end_p}): {sum_rev:,.2f} total `{target_col}` ({avg_monthly_rev:,.2f}/month)."
+        ]
+        limitations: list[str] = [
+            f"Forecast is derived solely from historical observations ({start_p} to {end_p}) and does not reflect post-period external changes."
+        ]
+
+        # 2. Short-Term Forecast Table
+        lines.append("\n### 2. Short-Term Forecast")
+        if forecast_result.get("status") == "completed" and forecast_result.get("forecast"):
+            lines.append("| Period | Forecast | 95% Interval (Lower – Upper) |")
+            lines.append("|---|---:|---:|")
+            for f_row in forecast_result["forecast"]:
+                lines.append(
+                    f"| {f_row['period']} | {f_row['forecast']:,.2f} | [{f_row['lower_95']:,.2f}, {f_row['upper_95']:,.2f}] |"
+                )
+            f_vals = [f_row["forecast"] for f_row in forecast_result["forecast"]]
+            insights.append(
+                f"Projected next {len(f_vals)} periods range from {min(f_vals):,.2f} to {max(f_vals):,.2f} per month."
+            )
+        else:
+            reason = forecast_result.get("reason") or "Insufficient monthly periods (need >= 6) for time-series regression."
+            lines.append(f"*Forecast skipped:* {reason}")
+            lines.append(f"- **Qualified Trailing Baseline**: Use the historical monthly average of **{avg_monthly_rev:,.2f}** as a baseline reference.")
+            limitations.append(reason)
+
+        # 3. Forecast Uncertainty & Limitations
+        lines.append("\n### 3. Forecast Uncertainty & Limitations")
+        perf = forecast_result.get("model_performance") or {}
+        if perf:
+            naive = (perf.get("baseline_comparisons") or {}).get("naive_last_value") or {}
+            ma3 = (perf.get("baseline_comparisons") or {}).get("moving_average_3") or {}
+            mape_str = f"{perf['mape_pct']:.2f}%" if perf.get("mape_pct") is not None else "N/A"
+            lines.append(
+                f"- **Model & Validation**: `{perf.get('model', 'RidgeTrendSeasonal')}` evaluated via chronological holdout "
+                f"({perf.get('train_periods')} train / {perf.get('test_periods')} test periods): "
+                f"**MAE = {perf.get('mae')}**, **RMSE = {perf.get('rmse')}**, **MAPE = {mape_str}**."
+            )
+            lines.append(
+                f"- **Baseline Comparison**: Naive last-value MAE = {naive.get('mae', 'N/A')} | 3-period moving avg MAE = {ma3.get('mae', 'N/A')}."
+            )
+        for lim in (forecast_result.get("limitations") or []) + limitations[:1]:
+            lines.append(f"- {lim}")
+
+        # 4. Risk Outlook (Observed vs Model-Predicted vs Statistical Anomalies)
+        lines.append("\n### 4. Risk Outlook")
+        observed_risks: list[str] = []
+        predicted_risks: list[str] = []
+        stat_anomalies: list[str] = []
+
+        if len(totals) >= 3:
+            mean_t = sum(totals) / len(totals)
+            var_t = sum((x - mean_t) ** 2 for x in totals) / (len(totals) - 1)
+            std_t = var_t ** 0.5
+            cv = (std_t / mean_t * 100.0) if mean_t else 0.0
+            if cv > 20.0:
+                observed_risks.append(f"High monthly revenue volatility (CV = {cv:.1f}%, std dev = {std_t:,.2f}).")
+            for p_lbl, val in zip(periods, totals):
+                z = (val - mean_t) / std_t if std_t > 0 else 0.0
+                if abs(z) > 2.0:
+                    stat_anomalies.append(f"Period `{p_lbl}` deviated from the monthly mean ({val:,.2f} vs {mean_t:,.2f}, z = {z:+.2f}).")
+        if perf.get("mape_pct") is not None and perf["mape_pct"] > 15.0:
+            predicted_risks.append(f"Model holdout error is elevated (MAPE = {perf['mape_pct']:.1f}%), indicating wider forecast uncertainty.")
+        if forecast_result.get("forecast"):
+            first_f = forecast_result["forecast"][0]["forecast"]
+            last_f = forecast_result["forecast"][-1]["forecast"]
+            if last_f < first_f * 0.95:
+                predicted_risks.append(f"Model projects a downward trajectory across the forecast horizon ({first_f:,.2f} -> {last_f:,.2f}).")
+
+        lines.append("- **Observed Historical Risks**: " + ("; ".join(observed_risks) if observed_risks else "Monthly revenue and volume remained relatively stable across observed periods."))
+        lines.append("- **Model-Predicted Risks**: " + ("; ".join(predicted_risks) if predicted_risks else "No sharp model-projected contraction detected; monitor 95% confidence bounds."))
+        lines.append("- **Statistical Anomalies**: " + ("; ".join(stat_anomalies) if stat_anomalies else "No monthly period exceeded |z| > 2.0."))
+
+        # 5. Segments / Entities Needing Attention
+        lines.append("\n### 5. Segments / Entities Needing Attention")
+        flagged_segments, seg_recs = AnalyzerAgent._evaluate_segment_risks(segment_risks)
+        if flagged_segments:
+            for item in flagged_segments[:8]:
+                lines.append(f"- {item}")
+            insights.extend(flagged_segments[:2])
+        else:
+            lines.append("- No segments showed material decline or excessive missing-category concentration.")
+
+        # 6. Concrete Recommendations
+        recommendations = list(dict.fromkeys(seg_recs + [
+            "Monitor monthly actuals against the 95% forecast interval to detect regime shifts early.",
+        ]))[:5]
+        lines.append("\n### 6. Recommended Actions")
+        for rec in recommendations:
+            lines.append(f"- {rec}")
+
+        return {
+            "answer": "\n".join(lines),
+            "key_insights": insights[:5],
+            "limitations": list(dict.fromkeys(limitations))[:4],
+            "recommendations": recommendations,
+            "follow_up_questions": [
+                f"Which products or items are showing declining revenue in {table_name}?",
+                "Explain how the forecast was generated",
+                f"Show monthly revenue and transaction counts in {table_name}",
+            ],
+        }
+
+    @staticmethod
+    def _evaluate_segment_risks(segment_risks: list[dict[str, Any]]) -> tuple[list[str], list[str]]:
+        """Identify declining, volatile, or NULL-heavy segments without penalizing low-revenue niches lacking volume."""
+        flagged: list[str] = []
+        recs: list[str] = []
+        for row in segment_risks:
+            dim = str(row.get("dimension", "segment"))
+            seg = str(row.get("segment", "Unknown"))
+            early_tx = int(row.get("early_tx") or 0)
+            recent_tx = int(row.get("recent_tx") or 0)
+            early_rev = float(row.get("early_rev") or 0.0)
+            recent_rev = float(row.get("recent_rev") or 0.0)
+            total_tx = int(row.get("total_tx") or 0)
+            total_rev = float(row.get("total_rev") or 0.0)
+
+            if seg.startswith("Unknown") and total_tx > 0:
+                flagged.append(
+                    f"`{dim}` = `{seg}`: {total_tx:,} records ({total_rev:,.2f} total) have missing category values."
+                )
+                recs.append(f"Enforce non-null validation on `{dim}` at ingestion ({total_tx:,} uncategorized records).")
+                continue
+
+            if early_tx >= 3 and early_rev > 0:
+                rev_pct = (recent_rev - early_rev) / early_rev * 100.0
+                tx_pct = ((recent_tx - early_tx) / early_tx * 100.0) if early_tx > 0 else 0.0
+                if rev_pct <= -10.0:
+                    flagged.append(
+                        f"`{dim}` = `{seg}`: revenue declined {rev_pct:.1f}% ({early_rev:,.2f} -> {recent_rev:,.2f}) "
+                        f"with transactions {early_tx} -> {recent_tx} ({tx_pct:+.1f}%)."
+                    )
+                    recs.append(f"Investigate `{seg}` (`{dim}`), which dropped {abs(rev_pct):.1f}% in the second half.")
+        return flagged, recs
+
+    @staticmethod
+    def _build_segment_attention_analysis(
+        results: list[dict[str, Any]],
+        table_name: str,
+    ) -> dict[str, Any]:
+        """Format period-half segment decline and attention analysis."""
+        flagged, recs = AnalyzerAgent._evaluate_segment_risks(results)
+        lines = [f"### Segment Performance & Attention Report (`{table_name}`)\n"]
+        if flagged:
+            lines.append("**Flagged Segments:**")
+            for f_item in flagged[:12]:
+                lines.append(f"- {f_item}")
+        else:
+            lines.append("No segments met the decline threshold (<= -10% with sufficient baseline volume). Showing top observed segments:")
+            for r in results[:6]:
+                lines.append(
+                    f"- `{r.get('dimension')}` = `{r.get('segment')}`: {int(r.get('total_tx') or 0):,} tx, "
+                    f"early rev {float(r.get('early_rev') or 0.0):,.2f} -> recent rev {float(r.get('recent_rev') or 0.0):,.2f}"
+                )
+
+        if recs:
+            lines.append("\n**Recommended Actions:**")
+            for rec in list(dict.fromkeys(recs))[:5]:
+                lines.append(f"- {rec}")
+
+        return {
+            "answer": "\n".join(lines),
+            "key_insights": (flagged[:5] if flagged else [f"Evaluated {len(results)} segment(s) across `{table_name}`."]),
+            "recommendations": list(dict.fromkeys(recs))[:5],
+            "follow_up_questions": [
+                "Forecast revenue for the next three months",
+                "What risks do you see based on historical patterns?",
+                "Explain how the forecast was generated",
+            ],
+        }
+
+    @staticmethod
+    def _build_multi_insight_analysis(
+        results: list[dict[str, Any]],
+        table_name: str,
+        sql_explanation: str | None = None,
+    ) -> dict[str, Any]:
+        """Synthesize up to 5 ranked, non-duplicate, data-grounded insights and concrete recommendations."""
+        overall_row = next((r for r in results if r.get("insight_area") == "overall"), None)
+        dim_rows = [r for r in results if str(r.get("insight_area", "")).endswith("_top")]
+        time_rows = [r for r in results if r.get("insight_area") == "monthly_peak"]
+
+        insights: list[str] = []
+        recommendations: list[str] = []
+
+        if overall_row:
+            cnt = overall_row.get("record_count", 0)
+            tot = overall_row.get("total_value")
+            avg = overall_row.get("avg_value")
+            insights.append(
+                f"Overall baseline across `{table_name}`: {cnt:,} records with total value {tot:,.2f} and average {avg:,.2f} per record."
+                if isinstance(cnt, int) and isinstance(tot, (int, float)) and isinstance(avg, (int, float))
+                else f"Overall baseline across `{table_name}`: {cnt} records, total {tot}, average {avg}."
+            )
+
+        # Group top segment per dimension
+        seen_areas: set[str] = set()
+        for r in dim_rows:
+            area = str(r.get("insight_area", ""))
+            if area in seen_areas:
+                continue
+            seen_areas.add(area)
+            dim_name = area[:-4] if area.endswith("_top") else area
+            seg = r.get("segment")
+            cnt = r.get("record_count", 0)
+            tot = r.get("total_value")
+            avg = r.get("avg_value")
+            insights.append(
+                f"Top `{dim_name}` segment is `{seg}` with {cnt:,} records, total {tot:,.2f}, and average {avg:,.2f}."
+                if isinstance(cnt, int) and isinstance(tot, (int, float)) and isinstance(avg, (int, float))
+                else f"Top `{dim_name}` segment is `{seg}` ({cnt} records, total {tot})."
+            )
+            if str(seg).startswith("Unknown"):
+                recommendations.append(
+                    f"Investigate missing/NULL `{dim_name}` values ({cnt:,} records, total {tot}) and enforce validation at ingestion."
+                    if isinstance(cnt, int)
+                    else f"Investigate missing/NULL `{dim_name}` values."
+                )
+            else:
+                recommendations.append(
+                    f"Prioritize inventory, pricing, or promotional focus around `{seg}` (`{dim_name}`), which leads at {tot}."
+                )
+
+        if time_rows:
+            top_period = time_rows[0]
+            p_seg = top_period.get("segment")
+            p_tot = top_period.get("total_value")
+            p_cnt = top_period.get("record_count", 0)
+            insights.append(
+                f"Peak monthly period is `{p_seg}` with {p_cnt:,} records and total value {p_tot:,.2f}."
+                if isinstance(p_cnt, int) and isinstance(p_tot, (int, float))
+                else f"Peak monthly period is `{p_seg}` ({p_cnt} records, total {p_tot})."
+            )
+            recommendations.append(
+                f"Align staffing and stock capacity with seasonal peaks observed in `{p_seg}`."
+            )
+
+        # Deduplicate and cap at 5
+        insights = list(dict.fromkeys(insights))[:5]
+        recommendations = list(dict.fromkeys(recommendations))[:5]
+
+        lines = [f"### Key Insights for `{table_name}`\n"]
+        for i, ins in enumerate(insights, start=1):
+            lines.append(f"{i}. {ins}")
+        if recommendations:
+            lines.append("\n### Recommended Actions")
+            for rec in recommendations:
+                lines.append(f"- {rec}")
+
+        return {
+            "answer": "\n".join(lines),
+            "key_insights": insights,
+            "recommendations": recommendations,
+            "follow_up_questions": [
+                f"Break down revenue and transaction count by primary category in {table_name}",
+                f"Show monthly trends for {table_name}",
+                f"Show the records responsible for the detected anomalies in {table_name}",
+            ],
+        }
+
+    @staticmethod
+    def _build_anomaly_check_analysis(
+        results: list[dict[str, Any]],
+        table_name: str,
+        sql_explanation: str | None = None,
+    ) -> dict[str, Any]:
+        """Summarize flagged records by anomaly_category with concrete IDs and feature values."""
+        by_cat: dict[str, list[dict[str, Any]]] = {}
+        for r in results:
+            cat = str(r.get("anomaly_category") or "Flagged Record")
+            by_cat.setdefault(cat, []).append(r)
+
+        lines = [f"### Anomaly & Data-Quality Investigation for `{table_name}`\n"]
+        lines.append(f"Flagged **{len(results):,} record(s)** (showing up to 500) categorized below:\n")
+        insights: list[str] = []
+        anomaly_details: list[dict[str, Any]] = []
+
+        for cat, rows in by_cat.items():
+            sample = rows[0]
+            # Pick first non-category identifier/descriptor + numeric values
+            preview_kv = ", ".join(
+                f"`{k}`={v}" for k, v in list(sample.items())[:6] if k != "anomaly_category"
+            )
+            lines.append(f"- **{cat}**: {len(rows):,} record(s) — example: {preview_kv}")
+            insights.append(f"{cat}: {len(rows):,} flagged record(s) (e.g., {preview_kv}).")
+            anomaly_details.append({"category": cat, "count": len(rows), "sample": sample})
+
+        recommendations: list[str] = []
+        if any("Data Quality" in c for c in by_cat):
+            recommendations.append("Review and remediate missing or negative values at the source or cleaning stage.")
+        if any("Statistical Outlier" in c for c in by_cat):
+            recommendations.append("Inspect statistical outliers (|z| > 3) to confirm whether they are valid high-value transactions before excluding them.")
+        if any("Duplicate" in c for c in by_cat):
+            recommendations.append("Deduplicate repeated identifier records after verifying whether they represent distinct line items.")
+
+        return {
+            "answer": "\n".join(lines),
+            "key_insights": insights[:5],
+            "recommendations": recommendations,
+            "anomaly_details": anomaly_details,
+            "follow_up_questions": [
+                f"Summarize the key numeric metrics for {table_name}",
+                f"Check data quality and missing values in {table_name}",
+                f"Show the top 10 records by total value in {table_name}",
+            ],
+        }
+
+    @staticmethod
+    def _build_descriptive_stats_analysis(
+        results: list[dict[str, Any]],
+        table_name: str,
+        sql_explanation: str | None = None,
+    ) -> dict[str, Any]:
+        """Format multi-metric descriptive statistics and skewness interpretations."""
+        lines = [f"### Numeric Metrics Summary for `{table_name}`\n"]
+        insights: list[str] = []
+
+        for row in results:
+            metric = str(row.get("metric", "metric"))
+            cnt = row.get("non_null_count")
+            mean = row.get("mean")
+            median = row.get("median")
+            min_v = row.get("min_val")
+            max_v = row.get("max_val")
+            std = row.get("std_dev")
+            skew = row.get("skewness")
+
+            if isinstance(skew, (int, float)):
+                if skew > 0.5:
+                    skew_desc = f"right-skewed (skewness = {skew:.2f})"
+                elif skew < -0.5:
+                    skew_desc = f"left-skewed (skewness = {skew:.2f})"
+                else:
+                    skew_desc = f"approximately symmetric (skewness = {skew:.2f})"
+            else:
+                skew_desc = "skewness unavailable"
+
+            lines.append(
+                f"- **`{metric}`**: count = {cnt:,} | mean = {mean} | median = {median} | "
+                f"min = {min_v} | max = {max_v} | std dev = {std} — *{skew_desc}*"
+                if isinstance(cnt, int)
+                else f"- **`{metric}`**: count = {cnt} | mean = {mean} | median = {median} | "
+                f"min = {min_v} | max = {max_v} | std dev = {std} — *{skew_desc}*"
+            )
+            insights.append(f"`{metric}`: mean {mean}, median {median}, range [{min_v}, {max_v}], {skew_desc}.")
+
+        return {
+            "answer": "\n".join(lines),
+            "key_insights": insights[:5],
+            "recommendations": [
+                "Inspect strongly skewed metrics using median and IQR alongside mean, as extreme values pull the average.",
+            ],
+            "follow_up_questions": [
+                f"Detect outliers or anomalous records in {table_name}",
+                f"Break down the main metrics by category in {table_name}",
+                f"Show the distribution or trends over time in {table_name}",
+            ],
+        }
 
     @staticmethod
     def _build_deterministic_retrieval_analysis(
@@ -634,10 +1168,26 @@ class AnalyzerAgent:
             sample_rows = table.get("sample", [])
 
             dtypes = {str(c.get("name")): str(c.get("type")) for c in columns if "name" in c}
-            domain_info = classify_domain(
-                column_names, dtypes, sample_rows, model=getattr(self, "model", "llama3.2"), base_url=getattr(self, "base_url", "http://localhost:11434")
-            )
+            persisted_domain = overview.get("domain")
+            if (
+                isinstance(persisted_domain, dict)
+                and persisted_domain.get("domain")
+                and len(tables) == 1
+            ):
+                domain_info = persisted_domain
+            else:
+                domain_info = classify_domain(
+                    column_names,
+                    dtypes,
+                    sample_rows,
+                    model=getattr(self, "model", "llama3.2"),
+                    base_url=getattr(self, "base_url", "http://localhost:11434"),
+                    table_name=table_name,
+                )
             domain = domain_info.get("domain", table_name.replace("_", " ").title())
+            subdomain = domain_info.get("subdomain")
+            analytical_context = domain_info.get("analytical_context")
+            domain_label = f"{domain} ({subdomain})" if subdomain and subdomain.lower() != domain.lower() else domain
             purpose = domain_info.get("reason", "General exploratory data analysis, statistical profiling, and pattern discovery.")
 
             def _col_tokens(name: str) -> set[str]:
@@ -665,11 +1215,12 @@ class AnalyzerAgent:
             col_breakdown = "\n".join(col_cats) if col_cats else ", ".join([f"`{c}`" for c in column_names[:15]])
 
             answer = (
-                f"**This is a {domain} dataset** containing **{row_count:,} records** across **{len(column_names)} columns**.\n\n"
+                f"**This is a {domain_label} dataset** containing **{row_count:,} records** across **{len(column_names)} columns**.\n\n"
                 f"### Key Characteristics\n"
                 f"- **Dataset Table**: `{table_name}`\n"
                 f"- **Size**: {row_count:,} rows × {len(column_names)} columns\n"
-                f"- **Main Purpose**: {purpose}\n\n"
+                + (f"- **Analytical Context**: {analytical_context}\n" if analytical_context else "")
+                + f"- **Main Purpose**: {purpose}\n\n"
                 f"### Core Column Breakdown & Categories\n"
                 f"{col_breakdown}\n\n"
                 f"### Summary\n"

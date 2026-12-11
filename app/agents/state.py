@@ -34,3 +34,5 @@ class PipelineState(TypedDict, total=False):
     final_sql: str | None
     schema_context: str  # injected schema profile text
     is_aggregated: bool
+    forecast_result: dict[str, Any]
+    segment_risks: list[dict[str, Any]]

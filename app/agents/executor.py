@@ -86,6 +86,8 @@ class ExecutorAgent:
             "formatting_check",
             "conversational",
             "visualization_advice",
+            "explain_sql",
+            "explain_forecast",
             "anomaly_explanation",
             "ml_recommendations",
             "out_of_scope",
@@ -181,7 +183,8 @@ class ExecutorAgent:
                     elapsed_ms,
                     clean_sql,
                 )
-                self.neo4j_tool.record_query(question, {"sql_hint": clean_sql, "intent": plan.get("intent", "")})
+                if self.neo4j_tool is not None:
+                    self.neo4j_tool.record_query(question, {"sql_hint": clean_sql, "intent": plan.get("intent", "")})
                 columns = list(results[0].keys()) if results else []
 
                 # Join row explosion check & warning
@@ -198,6 +201,43 @@ class ExecutorAgent:
                 from app.agents.planner import PlannerAgent
                 is_agg = bool(plan.get("is_aggregated")) or PlannerAgent._is_aggregated_sql(clean_sql)
 
+                forecast_result: dict[str, Any] = {}
+                segment_risks: list[dict[str, Any]] = []
+                if plan.get("intent") == "forecast_and_risk" and results:
+                    f_meta = plan.get("forecast_meta", {})
+                    horizon = int(f_meta.get("horizon") or 3)
+                    try:
+                        import pandas as pd
+                        from app.ml.forecaster import TimeSeriesForecaster
+                        forecast_result = TimeSeriesForecaster.forecast(
+                            pd.DataFrame(results),
+                            date_col="period",
+                            value_col="total_value",
+                            horizon=horizon,
+                            granularity="monthly",
+                        )
+                    except Exception as f_exc:
+                        LOGGER.warning("TimeSeriesForecaster failed: %s", f_exc)
+                        forecast_result = {"status": "skipped", "reason": str(f_exc)}
+
+                    dims = f_meta.get("dimensions") or []
+                    target_tbl = (plan.get("tables") or [None])[0]
+                    if target_tbl and dims and f_meta.get("value_col"):
+                        try:
+                            from app.agents import sql_builders
+                            schema_types = self.duckdb_tool.get_table_schema_types()
+                            seg_sql = sql_builders.build_segment_risk_sql(
+                                target_tbl,
+                                f_meta.get("date_col"),
+                                f_meta["value_col"],
+                                dims,
+                                col_types=schema_types.get(target_tbl, {}),
+                            )
+                            if seg_sql:
+                                segment_risks = self.duckdb_tool.execute_readonly(seg_sql)
+                        except Exception as s_exc:
+                            LOGGER.debug("Segment risk query skipped: %s", s_exc)
+
                 return {
                     "results": results,
                     "columns": columns,
@@ -207,6 +247,8 @@ class ExecutorAgent:
                     "error": None,
                     "is_aggregated": is_agg,
                     "limitations": warnings,
+                    "forecast_result": forecast_result,
+                    "segment_risks": segment_risks,
                 }
             except Exception as exc:
                 last_error = strip_ansi_codes(str(exc))

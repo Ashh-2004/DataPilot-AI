@@ -174,6 +174,7 @@ class DatasetClassifier:
 
         if not use_llm:
             fallback = self._fallback_classify(df, profile)
+            self._attach_unified_domain(fallback, df, profile)
             CLASSIFICATION_CACHE[cache_key] = dict(fallback)
             return fallback
 
@@ -218,6 +219,7 @@ class DatasetClassifier:
                     if isinstance(parsed, dict) and "dataset_type" in parsed:
                         confidence = float(parsed.get("confidence", 0.0))
                         if confidence >= 0.5:
+                            self._attach_unified_domain(parsed, df, profile)
                             CLASSIFICATION_CACHE[cache_key] = dict(parsed)
                             return parsed
                         else:
@@ -227,6 +229,7 @@ class DatasetClassifier:
 
         try:
             fallback = self._fallback_classify(df, profile)
+            self._attach_unified_domain(fallback, df, profile)
             CLASSIFICATION_CACHE[cache_key] = dict(fallback)
             return fallback
         except Exception as exc:
@@ -242,3 +245,20 @@ class DatasetClassifier:
                 "confidence": 0.0,
                 "reasoning": "Classification failed, using generic analyzer",
             }
+
+    @staticmethod
+    def _attach_unified_domain(result: dict[str, Any], df: pd.DataFrame, profile: dict[str, Any]) -> None:
+        """Attach unified domain/subdomain/analytical_context from domain_classifier."""
+        try:
+            from app.services.domain_classifier import classify_domain
+
+            columns = [str(c) for c in df.columns]
+            dtypes = {str(c): str(df[c].dtype) for c in df.columns}
+            sample_rows = df.head(5).to_dict(orient="records")
+            unified = classify_domain(columns, dtypes, sample_rows, use_llm=False)
+            result["domain"] = unified.get("domain", "Other")
+            result["subdomain"] = unified.get("subdomain", result["domain"])
+            result["analytical_context"] = unified.get("analytical_context", "General Analytics")
+            result["evidence"] = unified.get("evidence", [])
+        except Exception:
+            pass

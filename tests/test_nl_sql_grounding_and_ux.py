@@ -130,3 +130,51 @@ def test_anomaly_detector_skips_zip_code_when_metric_exists() -> None:
     })
     res = detector.detect(df)
     assert res["has_anomaly"] is False
+
+
+def test_dataset_overview_scopes_to_selected_table(tmp_path) -> None:
+    tool = _setup_two_table_db(tmp_path)
+    planner = PlannerAgent(duckdb_tool=tool, model="llama3.2", base_url="http://localhost:11434")
+    analyzer = AnalyzerAgent(model="llama3.2", base_url="http://localhost:11434", webhook_url="")
+
+    plan_out = planner.run({
+        "question": "Give me a complete overview of this dataset: row count, column types, key entities, and what each column represents.",
+        "table_name": "my_file_1",
+    })
+    assert plan_out["plan"]["intent"] == "dataset_overview"
+    assert plan_out["plan"]["tables"] == ["my_file_1"]
+
+    overview_tables = [t["name"] for t in plan_out["dataset_overview"]["tables"]]
+    assert overview_tables == ["my_file_1"]
+
+    fallback_out = analyzer._overview_fallback(plan_out["dataset_overview"])
+    assert "my_file_1" in fallback_out["answer"]
+    assert "zip_codes" not in fallback_out["answer"]
+
+
+def test_descriptive_stats_question_summarizes_all_numeric_metrics(tmp_path) -> None:
+    tool = _setup_two_table_db(tmp_path)
+    planner = PlannerAgent(duckdb_tool=tool, model="llama3.2", base_url="http://localhost:11434")
+    executor = ExecutorAgent(duckdb_tool=tool, neo4j_tool=None)
+    analyzer = AnalyzerAgent(model="llama3.2", base_url="http://localhost:11434", webhook_url="")
+
+    plan_out = planner.run({
+        "question": "Summarize the key numeric metrics (count, mean, median, min, max, standard deviation) and describe their distributions or skewness.",
+        "table_name": "my_file_1",
+    })
+    assert plan_out["plan"]["intent"] == "descriptive_stats"
+    assert plan_out["plan"]["tables"] == ["my_file_1"]
+
+    exec_out = executor.run(plan_out)
+    assert exec_out.get("error") is None
+    metrics = {r["metric"] for r in exec_out["results"]}
+    assert "actual_gross" in metrics
+    assert "average_gross" in metrics
+    assert "shows" in metrics
+
+    final_out = analyzer.run({**plan_out, **exec_out})
+    assert "Numeric Metrics Summary for `my_file_1`" in final_out["answer"]
+    assert "actual_gross" in final_out["answer"]
+    assert "skewness" in final_out["answer"].lower() or "symmetric" in final_out["answer"].lower() or "skewed" in final_out["answer"].lower()
+
+

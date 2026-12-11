@@ -427,6 +427,11 @@ def _validate_aggregations_and_types(
             continue
 
         for col_node in inner_expr.find_all(exp.Column):
+            if_anc = col_node.find_ancestor(exp.If)
+            if if_anc is not None and if_anc.this is not None:
+                # Ignore columns referenced only inside a CASE WHEN condition (not the summed/averaged value)
+                if any(c is col_node for c in if_anc.this.find_all(exp.Column)):
+                    continue
             resolved_col, col_type = _resolve_col_type(col_node, table_schema, alias_map)
             if resolved_col is None or col_type is None:
                 continue
@@ -444,6 +449,7 @@ def _validate_aggregations_and_types(
 def _validate_group_by(statement: exp.Expression) -> None:
     """Validate that SELECT queries mixing aggregate functions and non-aggregated columns include GROUP BY."""
     agg_classes = (exp.Count, exp.Sum, exp.Avg, exp.Min, exp.Max, exp.Stddev, exp.StddevPop, exp.StddevSamp, exp.Variance, exp.Median)
+    extra_agg_names = {"skewness", "kurtosis", "percentile_cont", "percentile_disc", "approx_quantile", "mode"}
     for select_node in statement.find_all(exp.Select):
         has_agg = False
         has_non_agg_col = False
@@ -452,7 +458,14 @@ def _validate_group_by(statement: exp.Expression) -> None:
             expr = proj.this if isinstance(proj, exp.Alias) else proj
             if isinstance(expr, exp.Window):
                 continue
-            has_proj_agg = any(isinstance(n, agg_classes) for n in expr.walk())
+            has_proj_agg = any(
+                (
+                    isinstance(n, agg_classes)
+                    or (isinstance(n, exp.Anonymous) and str(n.name or "").lower() in extra_agg_names)
+                )
+                and n.find_ancestor(exp.Select) is select_node
+                for n in expr.walk()
+            )
             if has_proj_agg:
                 has_agg = True
             else:

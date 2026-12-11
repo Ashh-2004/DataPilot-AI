@@ -216,6 +216,16 @@ class DuckDBTool:
                     sql_explanation VARCHAR
                 )
             """)
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS _dataset_classifications (
+                    table_name VARCHAR PRIMARY KEY,
+                    dataset_version INTEGER NOT NULL DEFAULT 1,
+                    schema_hash VARCHAR NOT NULL DEFAULT '',
+                    classification JSON NOT NULL,
+                    is_override BOOLEAN NOT NULL DEFAULT FALSE,
+                    updated_at TIMESTAMP DEFAULT current_timestamp
+                )
+            """)
             ensure_relationships_table(conn)
 
     # ------------------------------------------------------------------
@@ -270,6 +280,7 @@ class DuckDBTool:
                     conn.execute("DELETE FROM _cleaning_reports")
                     conn.execute("DELETE FROM _column_mappings")
                     conn.execute("DELETE FROM _dataset_reports")
+                    conn.execute("DELETE FROM _dataset_classifications")
                     conn.execute("DELETE FROM _table_relationships")
                 except Exception:
                     LOGGER.warning("Failed to clear one or more metadata tables during reset", exc_info=True)
@@ -306,6 +317,7 @@ class DuckDBTool:
                     ("DELETE FROM _cleaning_reports WHERE table_name = ?", [cleaned]),
                     ("DELETE FROM _column_mappings WHERE table_name = ?", [cleaned]),
                     ("DELETE FROM _dataset_reports WHERE table_name = ?", [cleaned]),
+                    ("DELETE FROM _dataset_classifications WHERE table_name = ?", [cleaned]),
                     (
                         "DELETE FROM _table_relationships WHERE from_table = ? OR to_table = ?",
                         [cleaned, cleaned],
@@ -450,6 +462,186 @@ class DuckDBTool:
             self._invalidate_caches()
             return len(result.cleaned_df)
 
+    def get_persisted_classification(self, table_name: str) -> dict[str, Any] | None:
+        """Retrieve persisted domain classification record for a table if present."""
+        self._ensure_metadata_tables()
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT dataset_version, schema_hash, classification, is_override, updated_at
+                FROM _dataset_classifications
+                WHERE table_name = ?
+                """,
+                [table_name],
+            ).fetchone()
+            if not row:
+                return None
+            raw_cls = row[2]
+            parsed = json.loads(raw_cls) if isinstance(raw_cls, str) else dict(raw_cls or {})
+            parsed["dataset_version"] = int(row[0] or 1)
+            parsed["schema_hash"] = str(row[1] or parsed.get("schema_hash", ""))
+            parsed["is_override"] = bool(row[3])
+            if row[4] is not None:
+                parsed["updated_at"] = str(row[4])
+            return parsed
+
+    def save_persisted_classification(
+        self,
+        table_name: str,
+        classification: dict[str, Any],
+        dataset_version: int = 1,
+        schema_hash: str = "",
+        is_override: bool = False,
+    ) -> dict[str, Any]:
+        """Persist domain classification against a dataset version and schema hash."""
+        self._ensure_metadata_tables()
+        payload = dict(classification)
+        payload["dataset_version"] = int(dataset_version)
+        payload["schema_hash"] = schema_hash or str(payload.get("schema_hash", ""))
+        payload["is_override"] = bool(is_override)
+        serialized = json.dumps(payload, default=str)
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO _dataset_classifications (
+                    table_name, dataset_version, schema_hash, classification, is_override, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, current_timestamp)
+                ON CONFLICT (table_name) DO UPDATE SET
+                    dataset_version = excluded.dataset_version,
+                    schema_hash = excluded.schema_hash,
+                    classification = excluded.classification,
+                    is_override = excluded.is_override,
+                    updated_at = excluded.updated_at
+                """,
+                [table_name, int(dataset_version), payload["schema_hash"], serialized, bool(is_override)],
+            )
+        return payload
+
+    def get_or_compute_domain_classification(
+        self,
+        table_name: str,
+        columns: list[str] | None = None,
+        dtypes: dict[str, str] | None = None,
+        sample_rows: list[dict[str, Any]] | None = None,
+        model: str = "llama3.2",
+        base_url: str = "http://localhost:11434",
+        use_llm: bool | None = None,
+        force_recalculate: bool = False,
+        clear_override: bool = False,
+    ) -> dict[str, Any]:
+        """Return persisted classification when valid for current version/schema, else compute and persist."""
+        from app.services.domain_classifier import classify_domain, compute_schema_hash
+
+        if columns is None or dtypes is None:
+            profile = build_schema_profile(self.database_path, table_name)
+            columns = [c["name"] for c in profile.get("columns", [])]
+            dtypes = {c["name"]: c["type"] for c in profile.get("columns", [])}
+
+        if sample_rows is None:
+            with self._connect() as conn:
+                sample_df = conn.execute(f'SELECT * FROM "{table_name}" LIMIT 5').fetchdf()
+                sample_rows = frame_to_serializable_records(sample_df)
+
+        with self._connect() as conn:
+            ver_row = conn.execute(
+                "SELECT COALESCE(MAX(version), 1) FROM _dataset_reports WHERE table_name = ?",
+                [table_name],
+            ).fetchone()
+            dataset_version = int(ver_row[0]) if ver_row and ver_row[0] else 1
+
+        schema_hash = compute_schema_hash(table_name, columns, dtypes, sample_rows)
+        persisted = self.get_persisted_classification(table_name)
+        if persisted:
+            if persisted.get("is_override") and not clear_override:
+                return persisted
+            if (
+                not force_recalculate
+                and persisted.get("schema_hash") == schema_hash
+                and int(persisted.get("dataset_version", 1)) == dataset_version
+            ):
+                return persisted
+
+        if use_llm is None:
+            import os
+            use_llm = os.getenv("DATAPILOT_UPLOAD_USE_LLM", "true").strip().lower() in {"1", "true", "yes"}
+
+        computed = classify_domain(
+            columns,
+            dtypes,
+            sample_rows,
+            model=model,
+            base_url=base_url,
+            table_name=table_name,
+            use_llm=use_llm,
+        )
+        return self.save_persisted_classification(
+            table_name,
+            computed,
+            dataset_version=dataset_version,
+            schema_hash=schema_hash,
+            is_override=False,
+        )
+
+    def override_domain_classification(
+        self,
+        table_name: str,
+        domain: str,
+        subdomain: str | None = None,
+        analytical_context: str | None = None,
+        reason: str | None = None,
+    ) -> dict[str, Any]:
+        """Manually override and persist a dataset's domain classification."""
+        from app.services.domain_classifier import compute_schema_hash, normalize_domain_label
+
+        if table_name not in self.list_user_tables(force_refresh=True):
+            raise KeyError(f"Dataset '{table_name}' not found.")
+
+        existing = self.get_persisted_classification(table_name) or {}
+        profile = build_schema_profile(self.database_path, table_name)
+        columns = [c["name"] for c in profile.get("columns", [])]
+        dtypes = {c["name"]: c["type"] for c in profile.get("columns", [])}
+        schema_hash = existing.get("schema_hash") or compute_schema_hash(table_name, columns, dtypes, [])
+
+        with self._connect() as conn:
+            ver_row = conn.execute(
+                "SELECT COALESCE(MAX(version), 1) FROM _dataset_reports WHERE table_name = ?",
+                [table_name],
+            ).fetchone()
+            dataset_version = int(ver_row[0]) if ver_row and ver_row[0] else 1
+
+        normalized_domain = normalize_domain_label(domain) if domain else "Other"
+        updated = {
+            **existing,
+            "domain": normalized_domain,
+            "subdomain": (subdomain or "").strip() or existing.get("subdomain") or normalized_domain,
+            "analytical_context": (analytical_context or "").strip() or existing.get("analytical_context") or "Custom Domain Analytics",
+            "confidence": 1.0,
+            "reason": (reason or "").strip() or f"User manually set domain to '{normalized_domain}'.",
+            "source": "user_override",
+            "is_override": True,
+            "schema_hash": schema_hash,
+            "dataset_version": dataset_version,
+        }
+        saved = self.save_persisted_classification(
+            table_name,
+            updated,
+            dataset_version=dataset_version,
+            schema_hash=schema_hash,
+            is_override=True,
+        )
+
+        # Keep latest persisted dataset report in sync if present
+        latest_report = self.get_dataset_report(table_name)
+        if latest_report:
+            latest_report["domain"] = saved
+            with self._connect() as conn:
+                conn.execute(
+                    "UPDATE _dataset_reports SET report = ? WHERE table_name = ? AND version = ?",
+                    [json.dumps(latest_report, default=str), table_name, int(latest_report.get("version", dataset_version))],
+                )
+        return saved
+
     def generate_and_save_dataset_report(
         self,
         table_name: str,
@@ -458,8 +650,6 @@ class DuckDBTool:
         base_url: str = "http://localhost:11434",
     ) -> dict[str, Any]:
         """Run profiling + quality + domain classification, assemble report, and persist to _dataset_reports table."""
-        from app.services.domain_classifier import classify_domain
-
         profile = build_schema_profile(self.database_path, table_name)
 
         with self._connect() as conn:
@@ -468,7 +658,14 @@ class DuckDBTool:
 
         columns = [c["name"] for c in profile.get("columns", [])]
         dtypes = {c["name"]: c["type"] for c in profile.get("columns", [])}
-        domain_info = classify_domain(columns, dtypes, sample_rows, model=model, base_url=base_url)
+        domain_info = self.get_or_compute_domain_classification(
+            table_name=table_name,
+            columns=columns,
+            dtypes=dtypes,
+            sample_rows=sample_rows,
+            model=model,
+            base_url=base_url,
+        )
 
         with self._connect() as conn:
             row = conn.execute(
@@ -828,12 +1025,17 @@ class DuckDBTool:
                     pass
         return columns
 
-    def dataset_overview(self) -> dict[str, Any]:
+    def dataset_overview(self, tables: list[str] | None = None) -> dict[str, Any]:
         """Return bounded metadata and a sample for conversational dataset walkthroughs."""
-        tables = self.list_user_tables()
+        all_tables = self.list_user_tables()
+        if tables:
+            wanted = {t.lower() for t in tables}
+            target_tables = [t for t in all_tables if t.lower() in wanted]
+        else:
+            target_tables = all_tables
         overview: dict[str, Any] = {"tables": []}
         with self._connect() as connection:
-            for table in tables:
+            for table in target_tables:
                 try:
                     profile = build_schema_profile(self.database_path, table)
                     sample = connection.execute(f'SELECT * FROM "{table}" LIMIT 10').fetchdf()

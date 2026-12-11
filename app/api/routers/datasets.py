@@ -12,7 +12,7 @@ import pandas as pd
 from fastapi import APIRouter, BackgroundTasks, Body, Depends, File, Form, HTTPException, Request, UploadFile
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import HTMLResponse, JSONResponse, Response
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from app.api.auth import require_admin_auth, require_api_auth
 from app.services.agent_security import redact_sensitive_error
@@ -717,3 +717,65 @@ def apply_clean_dataset_endpoint(
     return JSONResponse(
         content=jsonable_encoder(payload, custom_encoder={pd.Timestamp: lambda ts: ts.isoformat()})
     )
+
+
+class DomainOverrideRequest(BaseModel):
+    domain: str = Field(..., min_length=1, max_length=100)
+    subdomain: str | None = Field(default=None, max_length=120)
+    analytical_context: str | None = Field(default=None, max_length=150)
+    reason: str | None = Field(default=None, max_length=500)
+
+
+@router.get("/datasets/{name}/classification")
+def get_dataset_classification(name: str, request: Request) -> JSONResponse:
+    """Return persisted or computed domain classification for a dataset."""
+    tool = request.app.state.datapilot.duckdb_tool
+    if name not in tool.list_user_tables(force_refresh=True):
+        raise HTTPException(status_code=404, detail=f"Dataset '{name}' not found.")
+    cls = tool.get_or_compute_domain_classification(name)
+    return JSONResponse(content=jsonable_encoder(cls))
+
+
+@router.put("/datasets/{name}/classification", dependencies=[Depends(require_api_auth)])
+def override_dataset_classification(
+    name: str,
+    body: DomainOverrideRequest,
+    request: Request,
+) -> JSONResponse:
+    """Manually override and persist a dataset's domain classification."""
+    from app.analysis.pipeline import MEMORY_CACHE
+
+    tool = request.app.state.datapilot.duckdb_tool
+    try:
+        saved = tool.override_domain_classification(
+            table_name=name,
+            domain=body.domain,
+            subdomain=body.subdomain,
+            analytical_context=body.analytical_context,
+            reason=body.reason,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    existing_mem = MEMORY_CACHE.get(f"dataset_classification:{name}")
+    if isinstance(existing_mem, dict):
+        MEMORY_CACHE[f"dataset_classification:{name}"] = {**existing_mem, **saved}
+    return JSONResponse(content=jsonable_encoder(saved))
+
+
+@router.post("/datasets/{name}/classification/recalculate", dependencies=[Depends(require_api_auth)])
+def recalculate_dataset_classification(
+    name: str,
+    request: Request,
+    clear_override: bool = False,
+) -> JSONResponse:
+    """Explicitly recalculate domain classification for a dataset."""
+    tool = request.app.state.datapilot.duckdb_tool
+    if name not in tool.list_user_tables(force_refresh=True):
+        raise HTTPException(status_code=404, detail=f"Dataset '{name}' not found.")
+    cls = tool.get_or_compute_domain_classification(
+        name,
+        force_recalculate=True,
+        clear_override=clear_override,
+    )
+    return JSONResponse(content=jsonable_encoder(cls))

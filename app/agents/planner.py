@@ -132,6 +132,23 @@ class PlannerAgent:
                 table_cols=table_cols,
             )
 
+        # 0a-bis. Explicitly requested attributes/columns that do not exist in the active table
+        missing_cols = self._detect_missing_requested_columns(
+            rewritten_question,
+            scoped_table or (user_tables_hint[0] if len(user_tables_hint) == 1 else None),
+            table_cols,
+        )
+        if missing_cols:
+            return self._handle_missing_columns(
+                question=question,
+                rewritten_question=rewritten_question,
+                missing_cols=missing_cols,
+                schema=schema,
+                scoped_table=scoped_table,
+                user_tables=user_tables_hint,
+                table_cols=table_cols,
+            )
+
         # 0b. Visualization & attribute-capability guidance BEFORE SQL
         if self._is_visualization_advice_intent(rewritten_question):
             return self._handle_visualization_advice(
@@ -196,17 +213,45 @@ class PlannerAgent:
                 user_tables=user_tables_hint,
             )
 
+        # 0b. Forecast explanation follow-up shortcut
+        if self._is_explain_forecast_question(question) or self._is_explain_forecast_question(rewritten_question):
+            return self._handle_explain_forecast(
+                question=question,
+                rewritten_question=rewritten_question,
+                history=history,
+                schema=schema,
+                scoped_table=scoped_table,
+                user_tables=user_tables_hint,
+            )
+
+        # 0b-bis. SQL explanation follow-up shortcut (explain previous SQL without running bogus SQL)
+        if self._is_explain_sql_question(question) or self._is_explain_sql_question(rewritten_question):
+            return self._handle_explain_sql(
+                question=question,
+                rewritten_question=rewritten_question,
+                history=history,
+                schema=schema,
+                scoped_table=scoped_table,
+                user_tables=user_tables_hint,
+            )
+
         # Overview shortcut
         if self._is_overview_question(rewritten_question):
-            overview = self.duckdb_tool.dataset_overview()
+            tables = self.duckdb_tool.list_user_tables()
+            table = scoped_table or (tables[0] if tables else "uploaded_table")
+            overview_tables = referenced_tables if referenced_tables else ([table] if table in tables else tables)
+            overview = self.duckdb_tool.dataset_overview(tables=overview_tables)
             if profile:
                 overview["profile"] = profile
             if classification:
                 overview["classification"] = classification
             if sample and not overview.get("sample"):
                 overview["sample"] = sample
-            tables = self.duckdb_tool.list_user_tables()
-            table = scoped_table or (tables[0] if tables else "uploaded_table")
+            if table in tables and hasattr(self.duckdb_tool, "get_or_compute_domain_classification"):
+                try:
+                    overview["domain"] = self.duckdb_tool.get_or_compute_domain_classification(table_name=table)
+                except Exception as exc:
+                    LOGGER.debug("Persisted domain lookup failed for %s: %s", table, exc)
             return {
                 "question": rewritten_question,
                 "original_question": question,
@@ -263,7 +308,7 @@ class PlannerAgent:
         kg_prompt = ""
         if self.neo4j_tool is not None and hasattr(self.neo4j_tool, "format_business_graph_prompt"):
             try:
-                kg_prompt = self.neo4j_tool.format_business_graph_prompt(user_tables)
+                kg_prompt = self.neo4j_tool.format_business_graph_prompt(referenced_tables or user_tables)
             except Exception as exc:
                 LOGGER.debug("Knowledge graph context retrieval failed: %s", exc)
         enriched_schema = f"{schema}\n\n{kg_prompt}".strip() if kg_prompt else schema
@@ -498,17 +543,22 @@ When answering questions:
                 return std_plan
 
         # 0d. Comparison queries (include COUNT(*), SUM, AVG)
+        schema_types = duckdb_tool.get_table_schema_types() if duckdb_tool is not None else {}
+        target_col_types = schema_types.get(target_table, {}) if target_table else {}
+
         if target_table and ("compare" in q_lower or " vs " in q_lower or " versus " in q_lower):
-            comp_plan = cls._build_comparison_plan(q_lower, target_table, table_cols.get(target_table, []))
+            comp_plan = cls._build_comparison_plan(
+                q_lower, target_table, table_cols.get(target_table, []),
+                duckdb_tool=duckdb_tool, col_types=target_col_types,
+            )
             if comp_plan is not None:
                 return comp_plan
 
         # 0e. Top-N / Bottom-N entity by metric (e.g. "top 5 products by revenue")
-        schema_types = duckdb_tool.get_table_schema_types() if duckdb_tool is not None else {}
-        target_col_types = schema_types.get(target_table, {}) if target_table else {}
-
         if target_table:
-            top_n_plan = cls._build_top_n_plan(q_lower, target_table, table_cols.get(target_table, []))
+            top_n_plan = cls._build_top_n_plan(
+                q_lower, target_table, table_cols.get(target_table, []), col_types=target_col_types,
+            )
             if top_n_plan is not None:
                 return top_n_plan
 
@@ -520,6 +570,22 @@ When answering questions:
             if pct_plan is not None:
                 return pct_plan
 
+        # 0f-bis. Forecasting & risk outlook ("Forecast revenue...", "What is the short-term business outlook?", "What risks...")
+        if target_table:
+            forecast_plan = sql_builders.build_forecast_risk_plan(
+                q_lower, target_table, table_cols.get(target_table, []), col_types=target_col_types
+            )
+            if forecast_plan is not None:
+                return forecast_plan
+
+        # 0f-ter. Segment-level attention & declining revenue ("Which products are showing declining revenue?", "Which payment methods and locations need attention?")
+        if target_table:
+            seg_plan = sql_builders.build_segment_attention_plan(
+                q_lower, target_table, table_cols.get(target_table, []), col_types=target_col_types
+            )
+            if seg_plan is not None:
+                return seg_plan
+
         # 0g. Time-series aggregation (e.g. "how does revenue change monthly?")
         if target_table and not any(k in q_lower for k in (" where ", " join ", " across ", " compare ", " last month", " last quarter")):
             ts_plan = sql_builders.build_time_series_plan(
@@ -527,6 +593,30 @@ When answering questions:
             )
             if ts_plan is not None:
                 return ts_plan
+
+        # 0g-bis. Multi-metric descriptive statistics & distribution summary
+        if target_table and not any(k in q_lower for k in (" where ", " between ", " join ", " across ", " compare ", " correlation ")):
+            stats_plan = sql_builders.build_descriptive_stats_plan(
+                q_lower, target_table, table_cols.get(target_table, []), col_types=target_col_types
+            )
+            if stats_plan is not None:
+                return stats_plan
+
+        # 0g-ter. Multi-insight synthesis ("five most important insights and recommend actions")
+        if target_table:
+            insight_plan = sql_builders.build_multi_insight_plan(
+                q_lower, target_table, table_cols.get(target_table, []), col_types=target_col_types
+            )
+            if insight_plan is not None:
+                return insight_plan
+
+        # 0g-quater. Categorical grouping / breakdown ("break down revenue and transaction count by payment method")
+        if target_table and not any(k in q_lower for k in (" where ", " between ", " join ")):
+            breakdown_plan = sql_builders.build_categorical_breakdown_plan(
+                q_lower, target_table, table_cols.get(target_table, []), col_types=target_col_types
+            )
+            if breakdown_plan is not None:
+                return breakdown_plan
 
         # 0h. Schema-aware analytical aggregations (highest transactions, most revenue, sells most, avg value, distinct count)
         if target_table and not any(k in q_lower for k in (" where ", " between ", " join ", " across ", " compare ", " correlation ")):
@@ -954,6 +1044,61 @@ When answering questions:
 
         plan["sql_hint"] = sql
         return plan
+
+    @staticmethod
+    def _is_explain_forecast_question(question: str) -> bool:
+        """Detect whether the user is asking how the forecast was generated."""
+        q_lower = question.lower()
+        return any(
+            phrase in q_lower
+            for phrase in (
+                "how the forecast",
+                "explain the forecast",
+                "explain forecast",
+                "forecast was generated",
+                "forecasting method",
+                "forecast model",
+            )
+        )
+
+    def _handle_explain_forecast(
+        self,
+        question: str,
+        rewritten_question: str,
+        history: list[dict[str, Any]],
+        schema: str,
+        scoped_table: str | None,
+        user_tables: list[str],
+    ) -> dict[str, Any]:
+        """Explain how TimeSeriesForecaster generates and validates forecasts."""
+        table_label = scoped_table or (user_tables[0] if user_tables else "the active dataset")
+        msg = (
+            f"### How the Forecast Was Generated (`{table_label}`)\n\n"
+            f"1. **Historical Aggregation**: Read-only DuckDB SQL aggregates the target metric and transaction counts into chronological monthly periods (`DATE_TRUNC('month', ...)`), excluding NULL dates.\n"
+            f"2. **Feature Engineering**: Each period is mapped to a deterministic time index `t` plus annual cyclical seasonality features (`sin(2π·month/12)` and `cos(2π·month/12)`), using no future data.\n"
+            f"3. **Chronological Validation (No Random Split)**: The series is split chronologically (80% training / 20% holdout, minimum 2 test periods) to evaluate out-of-sample **MAE**, **RMSE**, and **MAPE** against both a **naive last-value** baseline and a **3-period moving average** baseline.\n"
+            f"4. **Forecasting & Uncertainty**: A `Ridge` regression model (`alpha=1.0`, `RidgeTrendSeasonal`) is refit on the full historical series to project the requested horizon, with 95% prediction intervals derived from the in-sample residual standard deviation (`± 1.96 · σ · √(1 + step/n)`).\n"
+            f"5. **Segment Risk & Attention**: Separate period-half DuckDB aggregations compare early vs. recent historical halves across categorical dimensions to surface declining or volatile segments."
+        )
+        return {
+            "question": rewritten_question,
+            "original_question": question,
+            "schema_context": schema,
+            "ambiguity_warnings": [],
+            "plan": {
+                "intent": "explain_forecast",
+                "tables": [table_label],
+                "columns": [],
+                "joins": [],
+                "sql_hint": "",
+                "response_message": msg,
+                "follow_up_questions": [
+                    "Forecast revenue for the next three months",
+                    "Which products are showing declining revenue?",
+                    "What risks do you see based on historical patterns?",
+                ],
+            },
+        }
 
     @staticmethod
     def _is_explain_sql_question(question: str) -> bool:
@@ -1395,16 +1540,101 @@ When answering questions:
         return data_handlers.handle_formatting_check(self.duckdb_tool, question, rewritten_question, schema, scoped_table, user_tables)
 
     @classmethod
-    def _build_top_n_plan(cls, q_lower: str, target_table: str, cols: list[str]) -> dict[str, Any] | None:
-        return sql_builders.build_top_n_plan(q_lower, target_table, cols, cls._extract_limit_number)
+    def _build_top_n_plan(
+        cls,
+        q_lower: str,
+        target_table: str,
+        cols: list[str],
+        col_types: dict[str, str] | None = None,
+    ) -> dict[str, Any] | None:
+        return sql_builders.build_top_n_plan(
+            q_lower, target_table, cols, cls._extract_limit_number, col_types=col_types
+        )
 
     @staticmethod
     def _match_column_phrase(phrase: str, cols: list[str]) -> str | None:
         return sql_builders.match_column_phrase(phrase, cols)
 
     @classmethod
-    def _build_comparison_plan(cls, q_lower: str, target_table: str, cols: list[str]) -> dict[str, Any] | None:
-        return sql_builders.build_comparison_plan(q_lower, target_table, cols)
+    def _build_comparison_plan(
+        cls,
+        q_lower: str,
+        target_table: str,
+        cols: list[str],
+        duckdb_tool: DuckDBTool | None = None,
+        col_types: dict[str, str] | None = None,
+    ) -> dict[str, Any] | None:
+        return sql_builders.build_comparison_plan(
+            q_lower, target_table, cols, duckdb_tool=duckdb_tool, col_types=col_types
+        )
+
+    def _handle_explain_sql(
+        self,
+        question: str,
+        rewritten_question: str,
+        history: list[dict[str, Any]],
+        schema: str,
+        scoped_table: str | None,
+        user_tables: list[str],
+    ) -> dict[str, Any]:
+        """Explain the most recently executed SQL query from conversation history or DuckDB history."""
+        from app.agents.analyzer import AnalyzerAgent
+
+        last_sql: str | None = None
+        last_table: str | None = scoped_table
+        for turn in reversed(history or []):
+            if not isinstance(turn, dict):
+                continue
+            cand = turn.get("sql") or turn.get("generated_sql") or turn.get("final_sql")
+            if isinstance(cand, str) and cand.strip():
+                last_sql = cand.strip()
+                last_table = turn.get("table_name") or last_table
+                break
+
+        if not last_sql and hasattr(self.duckdb_tool, "get_analysis_history"):
+            try:
+                hist = self.duckdb_tool.get_analysis_history(limit=5, table_name=scoped_table)
+                for rec in hist or []:
+                    cand = rec.get("generated_sql")
+                    if isinstance(cand, str) and cand.strip():
+                        last_sql = cand.strip()
+                        last_table = rec.get("table_name") or last_table
+                        break
+            except Exception:
+                pass
+
+        if last_sql:
+            explanation = AnalyzerAgent._explain_sql(last_sql) or "Executes a read-only DuckDB query against the active dataset."
+            msg = (
+                f"### SQL Query Explanation\n\n"
+                f"```sql\n{last_sql}\n```\n\n"
+                f"**What it does:** {explanation}"
+            )
+        else:
+            msg = (
+                "No prior SQL query was found in this session to explain. "
+                "Ask an analytical question first (for example, *\"Break down revenue by payment method\"*) and then ask me to explain its SQL."
+            )
+
+        return {
+            "question": rewritten_question,
+            "original_question": question,
+            "schema_context": schema,
+            "ambiguity_warnings": [],
+            "plan": {
+                "intent": "explain_sql",
+                "tables": [last_table] if last_table else (user_tables[:1] if user_tables else []),
+                "columns": [],
+                "joins": [],
+                "sql_hint": "",
+                "response_message": msg,
+                "follow_up_questions": [
+                    "Show monthly revenue and transaction counts",
+                    "Break down revenue and transaction count by payment method",
+                    "Show the records responsible for the detected anomalies",
+                ],
+            },
+        }
 
     @classmethod
     def _build_anomaly_sql(cls, target_table: str, cols: list[str], duckdb_tool: DuckDBTool | None = None) -> str | None:
@@ -1422,7 +1652,8 @@ When answering questions:
             "weather", "forecast today", "temperature outside", "rain today",
             "news today", "latest news", "stock price", "crypto price", "bitcoin",
             "tell me a joke", "who won", "cricket", "football", "movie", "recipe",
-            "what time is it", "current time",
+            "what time is it", "current time", "should i buy", "which phone",
+            "what is the capital of", "who is the president",
         )
         if not any(k in q_lower for k in off_topic_keywords):
             return False
@@ -1431,10 +1662,75 @@ When answering questions:
             [t.lower() for t in user_tables]
             + [c.lower() for cols in table_cols.values() for c in cols]
         )
-        for kw in ("weather", "temperature", "rain", "stock", "crypto", "movie", "news"):
+        for kw in ("weather", "temperature", "rain", "stock", "crypto", "movie", "news", "phone"):
             if kw in q_lower and kw in all_schema_tokens:
                 return False
         return True
+
+    @staticmethod
+    def _detect_missing_requested_columns(
+        question: str,
+        target_table: str | None,
+        table_cols: dict[str, list[str]],
+    ) -> list[str]:
+        """Detect well-known analytical attribute nouns explicitly requested by the user that do not exist in the table."""
+        if not target_table:
+            return []
+        cols = table_cols.get(target_table, [])
+        if not cols:
+            return []
+        col_tokens = {tok for c in cols for tok in re.split(r"[^a-z0-9]+", c.lower()) if tok}
+        q_lower = re.sub(r"\s+", " ", question.lower().strip())
+
+        candidate_attrs = (
+            "age", "gender", "sex", "salary", "income", "email", "phone", "address",
+            "country", "city", "state", "zip", "churn", "diagnosis", "patient",
+            "employee", "department", "gpa", "grade", "profit", "discount", "tax",
+        )
+        missing: list[str] = []
+        for attr in candidate_attrs:
+            if re.search(rf"\b{attr}\b", q_lower) and attr not in col_tokens:
+                missing.append(attr)
+        return missing
+
+    def _handle_missing_columns(
+        self,
+        question: str,
+        rewritten_question: str,
+        missing_cols: list[str],
+        schema: str,
+        scoped_table: str | None,
+        user_tables: list[str],
+        table_cols: dict[str, list[str]],
+    ) -> dict[str, Any]:
+        """Politely inform the user when requested attributes do not exist in the active dataset."""
+        target_table = scoped_table or (user_tables[0] if user_tables else None)
+        cols = table_cols.get(target_table, []) if target_table else []
+        missing_str = ", ".join(f"`{c}`" for c in missing_cols)
+        avail_str = ", ".join(f"`{c}`" for c in cols)
+        msg = (
+            f"The active dataset `{target_table}` does not contain {missing_str} column(s), "
+            f"so I cannot compute that metric or distribution without fabricating data.\n\n"
+            f"**Available columns in `{target_table}`:** {avail_str}"
+        )
+        return {
+            "question": rewritten_question,
+            "original_question": question,
+            "schema_context": schema,
+            "plan": {
+                "intent": "out_of_scope",
+                "tables": [target_table] if target_table else [],
+                "columns": cols,
+                "sql_hint": "",
+                "response_message": msg,
+                "key_insights": [f"Requested attribute(s) {missing_str} not found in `{target_table}`."],
+                "follow_up_questions": [
+                    f"Give me a complete overview of {target_table}",
+                    f"Summarize the key numeric metrics for {target_table}",
+                    f"Break down revenue and transaction count by category in {target_table}",
+                ],
+            },
+        }
 
     def _handle_out_of_scope(
         self,
