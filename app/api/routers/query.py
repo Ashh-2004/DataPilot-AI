@@ -24,6 +24,7 @@ class QueryRequest(BaseModel):
 
     question: str = Field(..., max_length=2000)
     history: list[dict[str, str]] = Field(default_factory=list, max_length=20)
+    table_name: str | None = Field(default=None, max_length=200)
 
 
 class SQLQueryRequest(BaseModel):
@@ -74,9 +75,13 @@ def query(body: QueryRequest, request: Request) -> JSONResponse:
     q_started = time.perf_counter()
     dp = request.app.state.datapilot
     try:
-        raw_result = dp.pipeline.invoke(
-            {"question": body.question, "history": body.history[-8:]}
-        )
+        pipeline_input: dict[str, Any] = {
+            "question": body.question,
+            "history": body.history[-8:],
+        }
+        if body.table_name:
+            pipeline_input["table_name"] = body.table_name
+        raw_result = dp.pipeline.invoke(pipeline_input)
         main_mod.AI_RESPONSE_LATENCY.observe(time.perf_counter() - q_started)
         if raw_result.get("anomaly"):
             main_mod.ANOMALY_COUNT.inc()

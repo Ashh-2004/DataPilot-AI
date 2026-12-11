@@ -9,6 +9,7 @@ class PipelineState(TypedDict, total=False):
     question: str
     original_question: str  # before follow-up rewriting
     history: list[dict[str, str]]
+    table_name: str | None  # optional active dataset selected in UI
     dataset_overview: dict[str, Any]
     plan: dict[str, Any]
     results: list[dict[str, Any]]

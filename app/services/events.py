@@ -112,7 +112,9 @@ class LocalEventBus(EventPublisher):
 
     def _ensure_table(self) -> None:
         with self._db_lock:
-            with duckdb.connect(self.database_path) as conn:
+            from app.mcp.duckdb_tool import duckdb_connection
+
+        with duckdb_connection(self.database_path) as conn:
                 conn.execute("""
                     CREATE TABLE IF NOT EXISTS _activity_events (
                         event_id VARCHAR PRIMARY KEY,
@@ -130,7 +132,9 @@ class LocalEventBus(EventPublisher):
         """Persist event to DuckDB and broadcast to WebSocket subscribers."""
         self._ensure_table()
         with self._db_lock:
-            with duckdb.connect(self.database_path) as conn:
+            from app.mcp.duckdb_tool import duckdb_connection
+
+        with duckdb_connection(self.database_path) as conn:
                 conn.execute(
                     """
                     INSERT OR REPLACE INTO _activity_events (
@@ -174,7 +178,9 @@ class LocalEventBus(EventPublisher):
         params.append(int(limit))
 
         with self._db_lock:
-            with duckdb.connect(self.database_path) as conn:
+            from app.mcp.duckdb_tool import duckdb_connection
+
+        with duckdb_connection(self.database_path) as conn:
                 rows = conn.execute(query, params).fetchall()
 
         cols = ["event_id", "event_type", "title", "message", "table_name", "severity", "metadata", "created_at"]

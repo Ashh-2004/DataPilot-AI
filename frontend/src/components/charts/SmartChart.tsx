@@ -112,6 +112,15 @@ const DARK_TOOLTIP_STYLE = {
   boxShadow: "0 12px 28px rgba(0, 0, 0, 0.5)",
 };
 
+const DARK_TOOLTIP_ITEM_STYLE = {
+  color: "#F4F1EA",
+};
+
+const DARK_TOOLTIP_LABEL_STYLE = {
+  color: "#A7B4C4",
+  fontWeight: 600,
+};
+
 export function SmartChart({
   spec,
   rows,
@@ -264,7 +273,11 @@ export function SmartChart({
                     stroke="#F2F6F9"
                     strokeOpacity={0.14}
                   />
-                  <Tooltip contentStyle={DARK_TOOLTIP_STYLE} />
+                  <Tooltip
+                    contentStyle={DARK_TOOLTIP_STYLE}
+                    itemStyle={DARK_TOOLTIP_ITEM_STYLE}
+                    labelStyle={DARK_TOOLTIP_LABEL_STYLE}
+                  />
                   <Legend wrapperStyle={{ fontSize: "12px", color: "#A7B4C4" }} />
                   {yKeys.map((yk, idx) => (
                     <Line
@@ -330,7 +343,11 @@ export function SmartChart({
                     stroke="#F2F6F9"
                     strokeOpacity={0.14}
                   />
-                  <Tooltip contentStyle={DARK_TOOLTIP_STYLE} />
+                  <Tooltip
+                    contentStyle={DARK_TOOLTIP_STYLE}
+                    itemStyle={DARK_TOOLTIP_ITEM_STYLE}
+                    labelStyle={DARK_TOOLTIP_LABEL_STYLE}
+                  />
                   <Legend wrapperStyle={{ fontSize: "12px", color: "#A7B4C4" }} />
                   {yKeys.map((yk, idx) => {
                     const color =
@@ -349,7 +366,11 @@ export function SmartChart({
                 </AreaChart>
               ) : chartType === "pie" ? (
                 <PieChart>
-                  <Tooltip contentStyle={DARK_TOOLTIP_STYLE} />
+                  <Tooltip
+                    contentStyle={DARK_TOOLTIP_STYLE}
+                    itemStyle={DARK_TOOLTIP_ITEM_STYLE}
+                    labelStyle={DARK_TOOLTIP_LABEL_STYLE}
+                  />
                   <Legend wrapperStyle={{ fontSize: "12px", color: "#A7B4C4" }} />
                   <Pie
                     data={data.slice(0, 10)}
@@ -398,6 +419,8 @@ export function SmartChart({
                   <Tooltip
                     cursor={{ strokeDasharray: "3 3", stroke: "#D4A359" }}
                     contentStyle={DARK_TOOLTIP_STYLE}
+                    itemStyle={DARK_TOOLTIP_ITEM_STYLE}
+                    labelStyle={DARK_TOOLTIP_LABEL_STYLE}
                   />
                   <Scatter data={data} fill="#D4A359" />
                 </ScatterChart>
@@ -428,6 +451,8 @@ export function SmartChart({
                   />
                   <Tooltip
                     contentStyle={DARK_TOOLTIP_STYLE}
+                    itemStyle={DARK_TOOLTIP_ITEM_STYLE}
+                    labelStyle={DARK_TOOLTIP_LABEL_STYLE}
                     cursor={{ fill: "rgba(242, 246, 249, 0.04)" }}
                   />
                   <Legend wrapperStyle={{ fontSize: "12px", color: "#A7B4C4" }} />

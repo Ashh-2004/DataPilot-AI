@@ -102,7 +102,8 @@ docker compose stop
 | **Neo4j Browser** | <http://localhost:7474> |
 | **n8n UI** | <http://localhost:5678> |
 | **Prometheus UI** | <http://localhost:9090> |
-| **Grafana Dashboard** | <http://localhost:3000> |
+| **Frontend UI** | <http://localhost:3001> |
+| **Grafana Dashboard** | <http://localhost:3002> |
 
 ---
 

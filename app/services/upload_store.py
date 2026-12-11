@@ -17,7 +17,9 @@ DEFAULT_PREVIEW_TTL_SECONDS = 3600.0
 def ensure_upload_tables(database_path: str) -> None:
     """Create _upload_jobs and _upload_previews tables in DuckDB if missing."""
     with _STORE_LOCK:
-        with duckdb.connect(database_path) as conn:
+        from app.mcp.duckdb_tool import duckdb_connection
+
+    with duckdb_connection(database_path) as conn:
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS _upload_jobs (
@@ -56,7 +58,9 @@ def create_job(database_path: str, job: dict[str, Any]) -> None:
     """Persist a new upload job record."""
     ensure_upload_tables(database_path)
     with _STORE_LOCK:
-        with duckdb.connect(database_path) as conn:
+        from app.mcp.duckdb_tool import duckdb_connection
+
+    with duckdb_connection(database_path) as conn:
             conn.execute(
                 """
                 INSERT OR REPLACE INTO _upload_jobs (
@@ -113,7 +117,9 @@ def update_job(database_path: str, job_id: str, **updates: Any) -> dict[str, Any
         return get_job(database_path, job_id)
     params.append(job_id)
     with _STORE_LOCK:
-        with duckdb.connect(database_path) as conn:
+        from app.mcp.duckdb_tool import duckdb_connection
+
+    with duckdb_connection(database_path) as conn:
             conn.execute(f"UPDATE _upload_jobs SET {', '.join(sets)} WHERE job_id = ?", params)
     return get_job(database_path, job_id)
 
@@ -122,7 +128,9 @@ def get_job(database_path: str, job_id: str) -> dict[str, Any] | None:
     """Retrieve an upload job record by ID."""
     ensure_upload_tables(database_path)
     with _STORE_LOCK:
-        with duckdb.connect(database_path) as conn:
+        from app.mcp.duckdb_tool import duckdb_connection
+
+    with duckdb_connection(database_path) as conn:
             row = conn.execute(
                 """
                 SELECT job_id, status, stage, total_files, completed_files,
@@ -163,7 +171,9 @@ def mark_interrupted_jobs_failed(database_path: str) -> int:
     ensure_upload_tables(database_path)
     now = time.time()
     with _STORE_LOCK:
-        with duckdb.connect(database_path) as conn:
+        from app.mcp.duckdb_tool import duckdb_connection
+
+    with duckdb_connection(database_path) as conn:
             rows = conn.execute(
                 "SELECT job_id FROM _upload_jobs WHERE status IN ('queued', 'running')"
             ).fetchall()
@@ -187,7 +197,9 @@ def prune_jobs(database_path: str, max_jobs: int = 100) -> None:
     """Delete oldest completed/failed jobs beyond max_jobs."""
     ensure_upload_tables(database_path)
     with _STORE_LOCK:
-        with duckdb.connect(database_path) as conn:
+        from app.mcp.duckdb_tool import duckdb_connection
+
+    with duckdb_connection(database_path) as conn:
             rows = conn.execute(
                 """
                 SELECT job_id FROM _upload_jobs
@@ -208,7 +220,9 @@ def create_preview(database_path: str, preview: dict[str, Any], ttl_seconds: flo
     ttl = ttl_seconds if ttl_seconds is not None else DEFAULT_PREVIEW_TTL_SECONDS
     expires_at = float(preview.get("expires_at", now + ttl))
     with _STORE_LOCK:
-        with duckdb.connect(database_path) as conn:
+        from app.mcp.duckdb_tool import duckdb_connection
+
+    with duckdb_connection(database_path) as conn:
             conn.execute(
                 """
                 INSERT OR REPLACE INTO _upload_previews (
@@ -233,7 +247,9 @@ def claim_preview(database_path: str, preview_id: str, target_status: str) -> tu
     ensure_upload_tables(database_path)
     now = time.time()
     with _STORE_LOCK:
-        with duckdb.connect(database_path) as conn:
+        from app.mcp.duckdb_tool import duckdb_connection
+
+    with duckdb_connection(database_path) as conn:
             row = conn.execute(
                 """
                 SELECT preview_id, file_path, filename, sheet_name, table_name, status, created_at, expires_at
@@ -285,7 +301,9 @@ def prune_previews(database_path: str, max_previews: int = 50) -> None:
     ensure_upload_tables(database_path)
     now = time.time()
     with _STORE_LOCK:
-        with duckdb.connect(database_path) as conn:
+        from app.mcp.duckdb_tool import duckdb_connection
+
+    with duckdb_connection(database_path) as conn:
             expired_rows = conn.execute(
                 "SELECT preview_id, file_path FROM _upload_previews WHERE status = 'pending' AND expires_at < ?",
                 [now],

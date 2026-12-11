@@ -4,6 +4,7 @@ import {
   AlertTriangle,
   Check,
   Database,
+  Download,
   ExternalLink,
   FileSpreadsheet,
   GitBranch,
@@ -114,6 +115,8 @@ export function DataWorkspacePage() {
   const [cleanError, setCleanError] = useState<string | null>(null);
   const [cleanPreviewTab, setCleanPreviewTab] = useState<"after" | "before" | "removed">("after");
   const [cleanToast, setCleanToast] = useState<string | null>(null);
+  const [cleanToastTable, setCleanToastTable] = useState<string | null>(null);
+  const [downloadingDataset, setDownloadingDataset] = useState(false);
   const [cleanOptions, setCleanOptions] = useState<CleanOptions>({
     drop_duplicates: true,
     drop_negative_values: true,
@@ -288,6 +291,30 @@ export function DataWorkspacePage() {
     setPreviewData(null);
   };
 
+  const handleDownloadDataset = async (targetName?: string) => {
+    const name = targetName || selectedDataset;
+    if (!name) return;
+    setDownloadingDataset(true);
+    try {
+      const csv = await api.downloadDatasetCsv(name);
+      const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = `${name}_cleaned.csv`;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      setReportError(
+        err instanceof ApiError ? err.detail : "Failed to download dataset."
+      );
+    } finally {
+      setDownloadingDataset(false);
+    }
+  };
+
   const handleOpenHtmlReport = async () => {
     if (!selectedDataset) return;
     try {
@@ -435,7 +462,11 @@ export function DataWorkspacePage() {
       setCleanToast(
         `Cleaned '${res.table_name}' (v${res.version}): ${res.rows_before.toLocaleString()} → ${res.rows_after.toLocaleString()} rows · Quality ${Math.round(res.clean_score)}%`
       );
-      window.setTimeout(() => setCleanToast(null), 6000);
+      setCleanToastTable(res.table_name);
+      window.setTimeout(() => {
+        setCleanToast(null);
+        setCleanToastTable(null);
+      }, 10000);
     } catch (err) {
       setCleanError(
         err instanceof ApiError
@@ -547,15 +578,28 @@ export function DataWorkspacePage() {
           )}
 
           {jobMessage && (
-            <div className="mb-3 flex items-center justify-between rounded-[8px] border border-[#34D399]/30 bg-[#34D399]/10 px-3.5 py-2.5 text-[13px] text-[#34D399]">
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-[8px] border border-[#34D399]/30 bg-[#34D399]/10 px-3.5 py-2.5 text-[13px] text-[#34D399]">
               <span>{jobMessage}</span>
-              <button
-                type="button"
-                onClick={() => setJobMessage(null)}
-                className="text-[#34D399]/75 hover:text-[#34D399]"
-              >
-                <X className="h-3.5 w-3.5" />
-              </button>
+              <div className="flex items-center gap-2">
+                {selectedDataset && (
+                  <button
+                    type="button"
+                    disabled={downloadingDataset}
+                    onClick={() => handleDownloadDataset(selectedDataset)}
+                    className="inline-flex items-center gap-1 rounded-[5px] border border-[#34D399]/40 bg-[#0E1319]/70 px-2.5 py-1 text-[11px] font-medium text-[#34D399] hover:bg-[#34D399]/15 disabled:opacity-50"
+                  >
+                    <Download className="h-3 w-3" />
+                    {downloadingDataset ? "Downloading..." : "Download CSV"}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setJobMessage(null)}
+                  className="text-[#34D399]/75 hover:text-[#34D399]"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
             </div>
           )}
 
@@ -667,9 +711,30 @@ export function DataWorkspacePage() {
                     Direct Ingest
                   </button>
                 </div>
+                <p className="text-[11px] leading-relaxed text-[#6B7D92]">
+                  <strong className="font-medium text-[#9FB0C3]">Preview &amp; Cleanse</strong>{" "}
+                  inspects schema, lists any columns or rows to be removed, and normalizes types before committing.{" "}
+                  <strong className="font-medium text-[#9FB0C3]">Direct Ingest</strong> cleans and commits immediately.
+                </p>
               </div>
             </div>
-          ) : (
+          ) : (() => {
+            const previewRemovedColumns =
+              previewData.removed_columns && previewData.removed_columns.length > 0
+                ? previewData.removed_columns
+                : (previewData.cleaning?.removed_columns ?? []);
+            const previewAuditTrail = Array.isArray(previewData.cleaning?.audit_trail)
+              ? previewData.cleaning.audit_trail
+              : [];
+            const renamedEntries =
+              previewData.cleaning?.columns_renamed &&
+              !Array.isArray(previewData.cleaning.columns_renamed)
+                ? Object.entries(previewData.cleaning.columns_renamed)
+                : [];
+            const rawScore = previewData.cleaning?.raw_score;
+            const cleanScore = previewData.cleaning?.clean_score;
+
+            return (
             <div className="space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-3 rounded-[8px] border border-[#438BEF]/30 bg-[#438BEF]/10 p-3.5">
                 <div>
@@ -680,6 +745,9 @@ export function DataWorkspacePage() {
                     Raw: {previewData.raw_shape[0]}×{previewData.raw_shape[1]} → Clean:{" "}
                     {previewData.clean_shape[0]}×{previewData.clean_shape[1]} · Format:{" "}
                     {previewData.ingestion.format}
+                    {rawScore != null && cleanScore != null
+                      ? ` · Quality: ${Math.round(rawScore)}% → ${Math.round(cleanScore)}%`
+                      : ""}
                   </div>
                 </div>
                 <div className="flex items-center gap-2">
@@ -703,6 +771,72 @@ export function DataWorkspacePage() {
                 </div>
               </div>
 
+              {previewRemovedColumns.length > 0 && (
+                <div className="rounded-[8px] border border-[#F87171]/30 bg-[#F87171]/10 p-3 text-[12px]">
+                  <div className="mb-1.5 font-semibold text-[#FCA5A5]">
+                    Columns Being Removed ({previewRemovedColumns.length})
+                  </div>
+                  <div className="space-y-1">
+                    {previewRemovedColumns.map((rc, idx) => (
+                      <div key={idx} className="flex flex-wrap items-center gap-2 text-[#FECACA]">
+                        <code className="rounded bg-[#0E1319]/80 px-1.5 py-0.5 font-mono text-[11px] text-[#FCA5A5]">
+                          {rc.column}
+                        </code>
+                        <span className="text-[11px] text-[#E5A9A9]">— {rc.reason}</span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {renamedEntries.length > 0 && (
+                <div className="rounded-[8px] border border-[#F2F6F9]/10 bg-[#0E1319] p-3 text-[12px]">
+                  <div className="mb-1.5 font-semibold text-[#9FB0C3]">
+                    Normalized Column Names ({renamedEntries.length})
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {renamedEntries.map(([orig, next]) => (
+                      <span
+                        key={orig}
+                        className="rounded border border-[#F2F6F9]/10 bg-[#151A21] px-2 py-0.5 font-mono text-[11px] text-[#9FB0C3]"
+                      >
+                        {orig} → <span className="text-[#F2F6F9]">{next}</span>
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {previewAuditTrail.length > 0 && (
+                <div className="rounded-[8px] border border-[#F2F6F9]/10 bg-[#0E1319] p-3 text-[12px]">
+                  <div className="mb-1.5 font-semibold text-[#9FB0C3]">
+                    Cleaning Operations ({previewAuditTrail.length})
+                  </div>
+                  <div className="space-y-1">
+                    {previewAuditTrail.map((step, idx) => (
+                      <div
+                        key={idx}
+                        className="flex flex-wrap items-baseline justify-between gap-2 text-[11px]"
+                      >
+                        <div className="text-[#F2F6F9]">
+                          <span className="font-medium">{String(step.action ?? step.step ?? "Step")}</span>
+                          {step.detail ? (
+                            <span className="ml-2 font-mono text-[#9FB0C3]">
+                              ({String(step.detail)})
+                            </span>
+                          ) : null}
+                        </div>
+                        {step.rows_before != null && step.rows_after != null && (
+                          <span className="font-mono text-[#6B7D92]">
+                            {String(step.rows_before)} → {String(step.rows_after)} rows
+                          </span>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
               {previewData.warnings.length > 0 && (
                 <div className="rounded-[8px] border border-[#FBBF24]/25 bg-[#FBBF24]/10 p-3 text-[12px] text-[#FBBF24]">
                   {previewData.warnings.map((w, i) => (
@@ -725,7 +859,8 @@ export function DataWorkspacePage() {
                 />
               </div>
             </div>
-          )}
+            );
+          })()}
         </section>
       )}
 
@@ -866,6 +1001,9 @@ export function DataWorkspacePage() {
                           Quality {Math.round(report.quality.clean_score)}%
                         </span>
                       )}
+                      {Boolean(report.cleaning_summary) && (
+                        <StatusBadge tone="success">Cleaned</StatusBadge>
+                      )}
                     </div>
                   )}
                 </div>
@@ -874,10 +1012,23 @@ export function DataWorkspacePage() {
                   <button
                     type="button"
                     onClick={handleOpenCleanPreview}
-                    className="inline-flex h-8 items-center gap-1.5 rounded-[6px] border border-[#D4A359]/35 bg-[#D4A359]/12 px-3 text-[12px] font-medium text-[#E9C482] transition-colors hover:bg-[#D4A359]/22"
+                    className={
+                      report?.cleaning_summary
+                        ? "inline-flex h-8 items-center gap-1.5 rounded-[6px] border border-[#F4F1EA]/12 bg-[#0A0B0E] px-3 text-[12px] font-medium text-[#B5B0A6] transition-colors hover:border-[#D4A359]/35 hover:text-[#E9C482]"
+                        : "inline-flex h-8 items-center gap-1.5 rounded-[6px] border border-[#D4A359]/35 bg-[#D4A359]/12 px-3 text-[12px] font-medium text-[#E9C482] transition-colors hover:bg-[#D4A359]/22"
+                    }
                   >
                     <Sparkles className="h-3.5 w-3.5" strokeWidth={1.5} />
-                    Clean Dataset
+                    {report?.cleaning_summary ? "Re-clean Dataset" : "Clean Dataset"}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleDownloadDataset(selectedDataset)}
+                    disabled={downloadingDataset}
+                    className="inline-flex h-8 items-center gap-1.5 rounded-[6px] border border-[#4CA87A]/35 bg-[#4CA87A]/12 px-3 text-[12px] font-medium text-[#8DE0B4] transition-colors hover:bg-[#4CA87A]/22 disabled:opacity-50"
+                  >
+                    <Download className="h-3.5 w-3.5" strokeWidth={1.5} />
+                    {downloadingDataset ? "Downloading..." : "Download CSV"}
                   </button>
                   <button
                     type="button"
@@ -1383,29 +1534,64 @@ export function DataWorkspacePage() {
 
               <div className="flex-1 space-y-4 overflow-y-auto p-5">
                 {cleanError && <ErrorBanner message={cleanError} />}
-                <div className="dp-sunken flex flex-wrap gap-x-5 gap-y-2 rounded-[8px] px-3.5 py-2.5 text-[12px]">
-                  {(
-                    [
-                      { key: "drop_duplicates", label: "Remove duplicates" },
-                      { key: "drop_negative_values", label: "Remove negative values" },
-                      { key: "drop_invalid_dates", label: "Remove invalid/future dates" },
-                      { key: "drop_missing_critical", label: "Remove rows with missing metrics" },
-                    ] as Array<{ key: keyof CleanOptions; label: string }>
-                  ).map((opt) => (
-                    <label
-                      key={opt.key}
-                      className="inline-flex cursor-pointer items-center gap-2 text-[#F4F1EA]"
-                    >
-                      <input
-                        type="checkbox"
-                        checked={Boolean(cleanOptions[opt.key])}
-                        disabled={cleanPreviewLoading || cleanApplying}
-                        onChange={() => handleToggleCleanOption(opt.key)}
-                        className="h-3.5 w-3.5 accent-[#D4A359]"
-                      />
-                      <span>{opt.label}</span>
-                    </label>
-                  ))}
+                {Boolean(report?.cleaning_summary) && (
+                  <div className="rounded-[8px] border border-[#4CA87A]/25 bg-[#4CA87A]/10 px-3.5 py-2.5 text-[12px] text-[#8DE0B4]">
+                    This dataset was already cleaned on ingest (v{report?.version}). Adjust the rules below if you want to re-clean with different options.
+                  </div>
+                )}
+                <div className="space-y-2.5">
+                  <div className="text-[11px] leading-relaxed text-[#B5B0A6]">
+                    Configure row-level cleaning rules below. Automatic structural hygiene also runs to trim whitespace, convert null tokens (<code className="font-mono text-[#F4F1EA]">"N/A"</code>, <code className="font-mono text-[#F4F1EA]">"null"</code>, empty strings) to <code className="font-mono text-[#F4F1EA]">NULL</code>, drop 100% empty or sparse (&lt;50% populated) columns, normalize column names to <code className="font-mono text-[#F4F1EA]">snake_case</code>, and infer native types.
+                  </div>
+                  <div className="dp-sunken grid grid-cols-1 gap-3 rounded-[8px] p-3.5 text-[12px] sm:grid-cols-2">
+                    {(
+                      [
+                        {
+                          key: "drop_duplicates",
+                          label: "Remove duplicate rows",
+                          description:
+                            "Drops exact duplicate records across all columns (after domain validation) so counts and aggregations are not inflated.",
+                        },
+                        {
+                          key: "drop_negative_values",
+                          label: "Remove negative metric values",
+                          description:
+                            "Drops rows with negative numbers in quantity, price, cost, revenue, amount, total, stock, or discount columns.",
+                        },
+                        {
+                          key: "drop_invalid_dates",
+                          label: "Remove invalid or future dates",
+                          description:
+                            "Parses date and timestamp columns and drops rows with unparseable date strings or timestamps in the future.",
+                        },
+                        {
+                          key: "drop_missing_critical",
+                          label: "Remove rows with missing metrics",
+                          description:
+                            "Drops rows where numeric metric/KPI columns (such as quantity, price, or revenue) are null or missing.",
+                        },
+                      ] as Array<{ key: keyof CleanOptions; label: string; description: string }>
+                    ).map((opt) => (
+                      <label
+                        key={opt.key}
+                        className="flex cursor-pointer items-start gap-2.5 rounded-[6px] border border-[#F4F1EA]/[0.06] bg-[#0A0B0E]/60 p-2.5 transition-colors hover:border-[#D4A359]/30"
+                      >
+                        <input
+                          type="checkbox"
+                          checked={Boolean(cleanOptions[opt.key])}
+                          disabled={cleanPreviewLoading || cleanApplying}
+                          onChange={() => handleToggleCleanOption(opt.key)}
+                          className="mt-0.5 h-3.5 w-3.5 shrink-0 accent-[#D4A359]"
+                        />
+                        <div>
+                          <div className="font-medium text-[#F4F1EA]">{opt.label}</div>
+                          <div className="mt-0.5 text-[11px] leading-snug text-[#9FB0C3]">
+                            {opt.description}
+                          </div>
+                        </div>
+                      </label>
+                    ))}
+                  </div>
                 </div>
                 {cleanPreviewLoading ? (
                   <LoadingSkeleton rows={6} />
@@ -1452,6 +1638,43 @@ export function DataWorkspacePage() {
                         </div>
                       )}
 
+                    {((cleanPreview.removed_columns?.length ?? 0) > 0 ||
+                      cleanPreview.columns_before.length > cleanPreview.columns_after.length) && (
+                      <div className="rounded-[8px] border border-[#F87171]/30 bg-[#F87171]/10 px-3.5 py-2.5 text-[12px]">
+                        <div className="mb-1.5 font-semibold text-[#FCA5A5]">
+                          Columns Being Removed (
+                          {cleanPreview.removed_columns?.length ??
+                            cleanPreview.columns_before.length - cleanPreview.columns_after.length}
+                          )
+                        </div>
+                        {cleanPreview.removed_columns && cleanPreview.removed_columns.length > 0 ? (
+                          <div className="space-y-1">
+                            {cleanPreview.removed_columns.map((rc, idx) => (
+                              <div key={idx} className="flex flex-wrap items-center gap-2 text-[#FECACA]">
+                                <code className="rounded bg-[#0A0B0E]/80 px-1.5 py-0.5 font-mono text-[11px] text-[#FCA5A5]">
+                                  {rc.column}
+                                </code>
+                                <span className="text-[11px] text-[#E5A9A9]">— {rc.reason}</span>
+                              </div>
+                            ))}
+                          </div>
+                        ) : (
+                          <div className="flex flex-wrap gap-1.5">
+                            {cleanPreview.columns_before
+                              .filter((c) => !cleanPreview.columns_after.includes(c))
+                              .map((c) => (
+                                <code
+                                  key={c}
+                                  className="rounded bg-[#0A0B0E]/80 px-1.5 py-0.5 font-mono text-[11px] text-[#FCA5A5]"
+                                >
+                                  {c}
+                                </code>
+                              ))}
+                          </div>
+                        )}
+                      </div>
+                    )}
+
                     {cleanPreview.warnings.length > 0 && (
                       <div className="rounded-[8px] border border-[#D4A359]/30 bg-[#D4A359]/10 px-3.5 py-2.5 text-[12px] text-[#E9C482]">
                         {cleanPreview.warnings.map((w, idx) => (
@@ -1476,11 +1699,18 @@ export function DataWorkspacePage() {
                               className="dp-sunken flex flex-wrap items-center justify-between gap-2 rounded-[8px] px-3.5 py-2 text-[12px]"
                             >
                               <div>
-                                <span className="font-mono font-semibold text-[#D4A359]">
-                                  {step.step}
-                                </span>
-                                <span className="mx-2 text-[#7C7870]">·</span>
-                                <span className="text-[#F4F1EA]">{step.action}</span>
+                                <div>
+                                  <span className="font-mono font-semibold text-[#D4A359]">
+                                    {step.step}
+                                  </span>
+                                  <span className="mx-2 text-[#7C7870]">·</span>
+                                  <span className="text-[#F4F1EA]">{step.action}</span>
+                                </div>
+                                {step.detail && (
+                                  <div className="mt-0.5 font-mono text-[11px] text-[#9FB0C3]">
+                                    {step.detail}
+                                  </div>
+                                )}
                               </div>
                               <div className="font-mono text-[11px] text-[#B5B0A6]">
                                 {step.rows_before} → {step.rows_after} rows ·{" "}
@@ -1601,9 +1831,23 @@ export function DataWorkspacePage() {
           >
             <Check className="h-4 w-4 text-[#4CA87A]" strokeWidth={2} />
             <span>{cleanToast}</span>
+            {cleanToastTable && (
+              <button
+                type="button"
+                disabled={downloadingDataset}
+                onClick={() => handleDownloadDataset(cleanToastTable)}
+                className="inline-flex items-center gap-1 rounded-[5px] border border-[#4CA87A]/40 bg-[#4CA87A]/15 px-2 py-1 text-[11px] font-semibold text-[#8DE0B4] hover:bg-[#4CA87A]/25 disabled:opacity-50"
+              >
+                <Download className="h-3 w-3" strokeWidth={1.75} />
+                {downloadingDataset ? "Downloading..." : "Download CSV"}
+              </button>
+            )}
             <button
               type="button"
-              onClick={() => setCleanToast(null)}
+              onClick={() => {
+                setCleanToast(null);
+                setCleanToastTable(null);
+              }}
               aria-label="Dismiss notification"
               className="ml-1 text-[#B5B0A6] hover:text-[#F4F1EA]"
             >

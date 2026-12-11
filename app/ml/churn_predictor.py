@@ -9,7 +9,7 @@ import pandas as pd
 from sklearn.compose import ColumnTransformer
 from sklearn.impute import SimpleImputer
 from sklearn.linear_model import LogisticRegression
-from sklearn.metrics import accuracy_score, f1_score, precision_score, recall_score, roc_auc_score
+from sklearn.metrics import accuracy_score, confusion_matrix, f1_score, precision_score, recall_score, roc_auc_score
 from sklearn.model_selection import train_test_split
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
@@ -150,6 +150,7 @@ class ChurnPredictor:
                 "recall": round(float(recall_score(y_test, y_pred, zero_division=0)), 4),
                 "f1": round(float(f1_score(y_test, y_pred, zero_division=0)), 4),
                 "roc_auc": round(roc_auc, 4) if roc_auc is not None else None,
+                "confusion_matrix": confusion_matrix(y_test, y_pred).tolist(),
             },
             "top_risk_factors": top_drivers,
             "limitations": [

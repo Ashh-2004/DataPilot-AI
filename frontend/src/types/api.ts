@@ -113,6 +113,11 @@ export interface DatasetReport {
   data_limitations?: string[];
 }
 
+export interface RemovedColumnInfo {
+  column: string;
+  reason: string;
+}
+
 export interface UploadPreviewResponse {
   preview_id: string;
   table_name: string;
@@ -127,6 +132,9 @@ export interface UploadPreviewResponse {
   };
   raw_shape: [number, number];
   clean_shape: [number, number];
+  raw_columns?: string[];
+  clean_columns?: string[];
+  removed_columns?: RemovedColumnInfo[];
   raw_sample: Record<string, unknown>[];
   clean_sample: Record<string, unknown>[];
   cleaning: {
@@ -135,7 +143,11 @@ export interface UploadPreviewResponse {
     quality_score?: number;
     rows_before?: number;
     rows_after?: number;
+    rows_removed?: number;
     duplicates_removed?: number;
+    empty_columns_dropped?: string[];
+    removed_columns?: RemovedColumnInfo[];
+    removed_rows?: Record<string, unknown>[];
     columns_renamed?: Record<string, string> | string[];
     type_conversions?: Record<string, string> | string[];
     audit_trail?: Array<Record<string, unknown>>;
@@ -536,6 +548,7 @@ export interface CleanPreviewResponse {
   rows_after: number;
   columns_before: string[];
   columns_after: string[];
+  removed_columns?: RemovedColumnInfo[];
   column_mapping: Record<string, string>;
   transformations: CleanTransformationStep[];
   removed_rows?: Record<string, unknown>[];
@@ -558,6 +571,7 @@ export interface ApplyCleanResponse {
   rows_after: number;
   columns_before: string[];
   columns_after: string[];
+  removed_columns?: RemovedColumnInfo[];
   raw_score: number;
   clean_score: number;
   transformations: CleanTransformationStep[];

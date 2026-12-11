@@ -200,7 +200,9 @@ def detect_relationships(database_path: str, auto_persist: bool = True) -> list[
     """
     started = time.perf_counter()
     # --- Read-only scan phase ---
-    with duckdb.connect(database_path) as conn:
+    from app.mcp.duckdb_tool import duckdb_connection
+
+    with duckdb_connection(database_path) as conn:
         # Get existing user tables (excluding metadata and raw backups)
         all_tables = [row[0] for row in conn.execute("SHOW TABLES").fetchall()]
         user_tables = [t for t in all_tables if not t.startswith("_") and not t.endswith("__raw") and "__v" not in t]
@@ -357,7 +359,9 @@ def detect_relationships(database_path: str, auto_persist: bool = True) -> list[
 
     # --- Write-only persist phase (separate connection to avoid write lock conflicts) ---
     if auto_persist and detected:
-        with duckdb.connect(database_path) as conn:
+        from app.mcp.duckdb_tool import duckdb_connection
+
+    with duckdb_connection(database_path) as conn:
             ensure_relationships_table(conn)
             for rel in detected:
                 conn.execute(
@@ -395,7 +399,9 @@ def detect_relationships(database_path: str, auto_persist: bool = True) -> list[
 
 def get_relationships(database_path: str, status: str | None = None) -> list[dict[str, Any]]:
     """Retrieve relationships from _table_relationships metadata table."""
-    with duckdb.connect(database_path) as conn:
+    from app.mcp.duckdb_tool import duckdb_connection
+
+    with duckdb_connection(database_path) as conn:
         try:
             query = """
                 SELECT id, from_table, from_column, to_table, to_column,
@@ -433,7 +439,9 @@ def update_relationship_status(database_path: str, rel_id: str, status: str) -> 
     """Update status of a relationship ('confirmed', 'suggested', 'rejected')."""
     if status not in ("confirmed", "suggested", "rejected"):
         raise ValueError(f"Invalid relationship status: {status}")
-    with duckdb.connect(database_path) as conn:
+    from app.mcp.duckdb_tool import duckdb_connection
+
+    with duckdb_connection(database_path) as conn:
         ensure_relationships_table(conn)
         conn.execute(
             "UPDATE _table_relationships SET status = ? WHERE id = ?",
@@ -444,7 +452,9 @@ def update_relationship_status(database_path: str, rel_id: str, status: str) -> 
 
 def save_relationship(database_path: str, rel: dict[str, Any]) -> None:
     """Save or update a relationship manually."""
-    with duckdb.connect(database_path) as conn:
+    from app.mcp.duckdb_tool import duckdb_connection
+
+    with duckdb_connection(database_path) as conn:
         ensure_relationships_table(conn)
         rel_id = rel.get("id") or f"{rel['from_table']}.{rel['from_column']}->{rel['to_table']}.{rel['to_column']}"
         conn.execute(
@@ -477,7 +487,9 @@ def save_relationship(database_path: str, rel: dict[str, Any]) -> None:
 
 def delete_relationship(database_path: str, rel_id: str) -> bool:
     """Delete a relationship by ID."""
-    with duckdb.connect(database_path) as conn:
+    from app.mcp.duckdb_tool import duckdb_connection
+
+    with duckdb_connection(database_path) as conn:
         ensure_relationships_table(conn)
         conn.execute("DELETE FROM _table_relationships WHERE id = ?", [rel_id])
         return True

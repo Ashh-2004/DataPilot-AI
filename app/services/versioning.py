@@ -36,7 +36,9 @@ def save_version_snapshot(duckdb_path: str, table_name: str, version: int, df: p
 
 def list_dataset_versions(duckdb_tool: Any, table_name: str) -> list[dict[str, Any]]:
     """List all saved report versions for a dataset ordered newest-first."""
-    with duckdb.connect(duckdb_tool.database_path) as conn:
+    from app.mcp.duckdb_tool import duckdb_connection
+
+    with duckdb_connection(duckdb_tool.database_path) as conn:
         rows = conn.execute(
             "SELECT version, report, created_at FROM _dataset_reports WHERE table_name = ? ORDER BY version DESC",
             [table_name],
@@ -131,7 +133,9 @@ def compare_dataset_versions(
         key_col = shared_pks[0]
         snap_from = f"{table_name}__v{from_version}"
         snap_to = f"{table_name}__v{to_version}"
-        with duckdb.connect(duckdb_tool.database_path) as conn:
+        from app.mcp.duckdb_tool import duckdb_connection
+
+    with duckdb_connection(duckdb_tool.database_path) as conn:
             existing_tbls = {r[0] for r in conn.execute("SHOW TABLES").fetchall()}
             if snap_from in existing_tbls and snap_to in existing_tbls:
                 df_from = conn.execute(f'SELECT * FROM "{snap_from}"').fetchdf()
@@ -189,7 +193,9 @@ def compare_dataset_versions(
         "created_at": created_at,
     }
 
-    with duckdb.connect(duckdb_tool.database_path) as conn:
+    from app.mcp.duckdb_tool import duckdb_connection
+
+    with duckdb_connection(duckdb_tool.database_path) as conn:
         ensure_version_tables(conn)
         conn.execute(
             """
@@ -205,7 +211,9 @@ def compare_dataset_versions(
 
 def list_version_comparisons(duckdb_tool: Any, table_name: str, limit: int = 20) -> list[dict[str, Any]]:
     """Retrieve historical version comparison reports for a dataset."""
-    with duckdb.connect(duckdb_tool.database_path) as conn:
+    from app.mcp.duckdb_tool import duckdb_connection
+
+    with duckdb_connection(duckdb_tool.database_path) as conn:
         ensure_version_tables(conn)
         rows = conn.execute(
             "SELECT report FROM _version_comparisons WHERE table_name = ? ORDER BY created_at DESC LIMIT ?",

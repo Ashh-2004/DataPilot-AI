@@ -153,7 +153,7 @@ export function AskDataPage() {
           setCoreStage((prev) => (prev === "executing" ? "analyzing" : prev));
         }, 3000);
 
-        const res = await api.askQuery(q, chatHistory);
+        const res = await api.askQuery(q, chatHistory, selectedDataset);
         window.clearTimeout(execTimer);
         window.clearTimeout(analyzeTimer);
 
@@ -175,7 +175,7 @@ export function AskDataPage() {
         setLoading(false);
       }
     },
-    [loading, turns, loadHistory, historyQuery]
+    [loading, turns, loadHistory, historyQuery, selectedDataset]
   );
 
   // Handle cross-workspace pendingQuestion
@@ -232,6 +232,26 @@ export function AskDataPage() {
     return [];
   }, [report, selectedDataset]);
 
+  const handleClearChat = useCallback(() => {
+    setTurns([]);
+    setExpandedSql({});
+    setViewMode({});
+    setCoreStage("idle");
+  }, []);
+
+  const handleClearHistory = useCallback(async () => {
+    const ids = historyItems.map((h) => h.analysis_id);
+    setHistoryItems([]);
+    setHistoryQuery("");
+    for (const id of ids) {
+      try {
+        await api.deleteHistoryItem(id);
+      } catch {
+        // Ignore if admin key is required or item already removed
+      }
+    }
+  }, [historyItems]);
+
   const handleCopySql = (id: string, sql: string) => {
     navigator.clipboard.writeText(sql);
     setCopiedId(id);
@@ -250,13 +270,26 @@ export function AskDataPage() {
                 Analysis History
               </span>
             </div>
-            <button
-              type="button"
-              onClick={() => setTurns([])}
-              className="rounded px-2 py-0.5 text-[11px] font-medium text-[#438BEF] hover:bg-[#438BEF]/10"
-            >
-              New Session
-            </button>
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                onClick={handleClearChat}
+                disabled={loading || turns.length === 0}
+                title="Clear current chat and reset LLM context"
+                className="rounded px-2 py-0.5 text-[11px] font-medium text-[#438BEF] hover:bg-[#438BEF]/10 disabled:opacity-45"
+              >
+                Clear Chat
+              </button>
+              <button
+                type="button"
+                onClick={handleClearHistory}
+                disabled={historyItems.length === 0}
+                title="Clear analysis history list"
+                className="rounded px-2 py-0.5 text-[11px] font-medium text-[#F87171] hover:bg-[#F87171]/10 disabled:opacity-45"
+              >
+                Clear
+              </button>
+            </div>
           </div>
 
           <div className="relative mb-3">
@@ -367,6 +400,16 @@ export function AskDataPage() {
           </div>
 
           <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={handleClearChat}
+              disabled={loading || turns.length === 0}
+              title="Clear conversation and reset LLM context"
+              className="inline-flex h-7 items-center gap-1.5 rounded-[6px] border border-[#F2F6F9]/12 bg-[#151A21] px-2.5 text-[11px] font-medium text-[#9FB0C3] hover:border-[#F87171]/40 hover:text-[#F87171] disabled:cursor-not-allowed disabled:opacity-45"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+              {turns.length > 0 ? `Clear Chat (${turns.length})` : "Clear Chat"}
+            </button>
             {selectedDataset && (
               <StatusBadge tone="primary">{selectedDataset}</StatusBadge>
             )}
@@ -569,184 +612,177 @@ export function AskDataPage() {
                           </div>
                         )}
 
-                          {res.ambiguity_warnings &&
-                      res.ambiguity_warnings.length > 0 && (
-                        <div className="rounded-[8px] border border-[#D49A45]/25 bg-[#D49A45]/[0.08] px-3.5 py-2 text-[12px] text-[#D49A45]">
-                          {res.ambiguity_warnings.map((w, i) => (
-                            <div key={i} className="flex items-center gap-2">
-                              <AlertTriangle
-                                className="h-3.5 w-3.5 shrink-0"
-                                strokeWidth={1.5}
+                        {res.ambiguity_warnings &&
+                          res.ambiguity_warnings.length > 0 && (
+                            <div className="rounded-[8px] border border-[#D49A45]/25 bg-[#D49A45]/[0.08] px-3.5 py-2 text-[12px] text-[#D49A45]">
+                              {res.ambiguity_warnings.map((w, i) => (
+                                <div key={i} className="flex items-center gap-2">
+                                  <AlertTriangle
+                                    className="h-3.5 w-3.5 shrink-0"
+                                    strokeWidth={1.5}
+                                  />
+                                  <span>{w}</span>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+
+                        {res.answer && (
+                          <div className="rounded-[8px] border border-[#F4F1EA]/[0.08] bg-[#0A0B0E] p-4">
+                            <FormattedAnswer text={res.answer} />
+                          </div>
+                        )}
+
+                        {/* Key Insights & Recommendations */}
+                        {(res.key_insights?.length > 0 ||
+                          res.recommendations?.length > 0) && (
+                            <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                              {res.key_insights?.length > 0 && (
+                                <div className="dp-sunken rounded-[8px] p-3.5">
+                                  <div className="mb-2 flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-[#438BEF]">
+                                    <Lightbulb className="h-3.5 w-3.5" />
+                                    Key Insights
+                                  </div>
+                                  <ul className="list-disc space-y-1 pl-4 text-[12px] text-[#9FB0C3]">
+                                    {res.key_insights.map((ins, i) => (
+                                      <li key={i}>{ins}</li>
+                                    ))}
+                                  </ul>
+                                </div>
+                              )}
+                              {res.recommendations?.length > 0 && (
+                                <div className="dp-sunken rounded-[8px] p-3.5">
+                                  <div className="mb-2 text-[11px] font-semibold uppercase tracking-wider text-[#34D399]">
+                                    Recommendations
+                                  </div>
+                                  <ul className="list-disc space-y-1 pl-4 text-[12px] text-[#9FB0C3]">
+                                    {res.recommendations.map((rec, i) => (
+                                      <li key={i}>{rec}</li>
+                                    ))}
+                                  </ul>
+                                </div>
+                              )}
+                            </div>
+                          )}
+
+                        {/* Visualization & Data Table */}
+                        {res.results && res.results.length > 0 && (
+                          <div className="space-y-3">
+                            <div className="flex items-center justify-between">
+                              <span className="text-[12px] font-semibold text-[#9FB0C3]">
+                                Query Results
+                              </span>
+                              <div className="inline-flex rounded-[6px] border border-[#F2F6F9]/10 bg-[#0E1319] p-0.5 text-[11px]">
+                                {(["split", "chart", "table"] as const).map(
+                                  (m) => (
+                                    <button
+                                      key={m}
+                                      type="button"
+                                      onClick={() =>
+                                        setViewMode((p) => ({
+                                          ...p,
+                                          [turn.id]: m,
+                                        }))
+                                      }
+                                      className={`rounded-[4px] px-2.5 py-1 capitalize ${mode === m
+                                        ? "bg-[#438BEF]/20 font-medium text-[#60A5FA]"
+                                        : "text-[#9FB0C3] hover:text-[#F2F6F9]"
+                                        }`}
+                                    >
+                                      {m}
+                                    </button>
+                                  )
+                                )}
+                              </div>
+                            </div>
+
+                            {(mode === "split" || mode === "chart") && (
+                              <SmartChart
+                                spec={res.chart}
+                                rows={res.results}
+                                columns={res.columns}
+                                height={280}
                               />
-                              <span>{w}</span>
-                            </div>
-                          ))}
-                        </div>
-                      )}
+                            )}
 
-                    {res.answer && (
-                      <div className="rounded-[8px] border border-[#F4F1EA]/[0.08] bg-[#0A0B0E] p-4">
-                        <FormattedAnswer text={res.answer} />
-                      </div>
-                    )}
-
-                    {/* Analytical Answer */}
-                    {res.answer && (
-                      <div className="rounded-[10px] border border-[#F2F6F9]/[0.08] bg-[#0E1319] p-4 text-[13px] leading-relaxed text-[#F2F6F9]">
-                        {res.answer}
-                      </div>
-                    )}
-
-                    {/* Key Insights & Recommendations */}
-                    {(res.key_insights?.length > 0 ||
-                      res.recommendations?.length > 0) && (
-                        <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-                          {res.key_insights?.length > 0 && (
-                            <div className="dp-sunken rounded-[8px] p-3.5">
-                              <div className="mb-2 flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-[#438BEF]">
-                                <Lightbulb className="h-3.5 w-3.5" />
-                                Key Insights
-                              </div>
-                              <ul className="list-disc space-y-1 pl-4 text-[12px] text-[#9FB0C3]">
-                                {res.key_insights.map((ins, i) => (
-                                  <li key={i}>{ins}</li>
-                                ))}
-                              </ul>
-                            </div>
-                          )}
-                          {res.recommendations?.length > 0 && (
-                            <div className="dp-sunken rounded-[8px] p-3.5">
-                              <div className="mb-2 text-[11px] font-semibold uppercase tracking-wider text-[#34D399]">
-                                Recommendations
-                              </div>
-                              <ul className="list-disc space-y-1 pl-4 text-[12px] text-[#9FB0C3]">
-                                {res.recommendations.map((rec, i) => (
-                                  <li key={i}>{rec}</li>
-                                ))}
-                              </ul>
-                            </div>
-                          )}
-                        </div>
-                      )}
-
-                    {/* Visualization & Data Table */}
-                    {res.results && res.results.length > 0 && (
-                      <div className="space-y-3">
-                        <div className="flex items-center justify-between">
-                          <span className="text-[12px] font-semibold text-[#9FB0C3]">
-                            Query Results
-                          </span>
-                          <div className="inline-flex rounded-[6px] border border-[#F2F6F9]/10 bg-[#0E1319] p-0.5 text-[11px]">
-                            {(["split", "chart", "table"] as const).map(
-                              (m) => (
-                                <button
-                                  key={m}
-                                  type="button"
-                                  onClick={() =>
-                                    setViewMode((p) => ({
-                                      ...p,
-                                      [turn.id]: m,
-                                    }))
-                                  }
-                                  className={`rounded-[4px] px-2.5 py-1 capitalize ${mode === m
-                                    ? "bg-[#438BEF]/20 font-medium text-[#60A5FA]"
-                                    : "text-[#9FB0C3] hover:text-[#F2F6F9]"
-                                    }`}
-                                >
-                                  {m}
-                                </button>
-                              )
+                            {(mode === "split" || mode === "table") && (
+                              <DataTable
+                                rows={res.results}
+                                columns={res.columns}
+                                pageSize={8}
+                                exportFilename={`datapilot-query-${turn.id}.csv`}
+                              />
                             )}
                           </div>
-                        </div>
-
-                        {(mode === "split" || mode === "chart") && (
-                          <SmartChart
-                            spec={res.chart}
-                            rows={res.results}
-                            columns={res.columns}
-                            height={280}
-                          />
                         )}
 
-                        {(mode === "split" || mode === "table") && (
-                          <DataTable
-                            rows={res.results}
-                            columns={res.columns}
-                            pageSize={8}
-                            exportFilename={`datapilot-query-${turn.id}.csv`}
-                          />
-                        )}
+                        {/* Follow-up Questions */}
+                        {res.follow_up_questions &&
+                          res.follow_up_questions.length > 0 && (
+                            <div className="flex flex-wrap items-center gap-2 pt-1">
+                              <span className="text-[11px] text-[#6B7D92]">
+                                Follow up:
+                              </span>
+                              {res.follow_up_questions.slice(0, 3).map((fq) => (
+                                <button
+                                  key={fq}
+                                  type="button"
+                                  disabled={loading}
+                                  onClick={() => submitQuestion(fq)}
+                                  className="rounded-full border border-[#F2F6F9]/12 bg-[#0E1319] px-3 py-1 text-[11px] text-[#9FB0C3] hover:border-[#438BEF]/45 hover:text-[#F2F6F9]"
+                                >
+                                  {fq}
+                                </button>
+                              ))}
+                            </div>
+                          )}
                       </div>
-                    )}
-
-                    {/* Follow-up Questions */}
-                    {res.follow_up_questions &&
-                      res.follow_up_questions.length > 0 && (
-                        <div className="flex flex-wrap items-center gap-2 pt-1">
-                          <span className="text-[11px] text-[#6B7D92]">
-                            Follow up:
-                          </span>
-                          {res.follow_up_questions.slice(0, 3).map((fq) => (
-                            <button
-                              key={fq}
-                              type="button"
-                              disabled={loading}
-                              onClick={() => submitQuestion(fq)}
-                              className="rounded-full border border-[#F2F6F9]/12 bg-[#0E1319] px-3 py-1 text-[11px] text-[#9FB0C3] hover:border-[#438BEF]/45 hover:text-[#F2F6F9]"
-                            >
-                              {fq}
-                            </button>
-                          ))}
-                        </div>
-                      )}
+                    )
+                    }
                   </div>
-                )
-              }
-                  </div>
-          );
+                );
               })}
-        </div>
+            </div>
           )}
-      </div>
-
-      {/* Bottom Composer */}
-      <form
-        onSubmit={(e) => {
-          e.preventDefault();
-          submitQuestion(input);
-        }}
-        className="border-t border-[#F2F6F9]/[0.08] bg-[#0E1319]/90 p-3.5"
-      >
-        <div className="mx-auto flex max-w-4xl items-end gap-2">
-          <textarea
-            rows={1}
-            value={input}
-            onChange={(e) => setInput(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter" && !e.shiftKey) {
-                e.preventDefault();
-                submitQuestion(input);
-              }
-            }}
-            placeholder={
-              selectedDataset
-                ? `Ask a question about ${selectedDataset}... (Enter to send)`
-                : "Ask a natural-language question... (Enter to send)"
-            }
-            className="max-h-32 min-h-[42px] flex-1 resize-none rounded-[8px] border border-[#F2F6F9]/12 bg-[#151A21] px-3.5 py-2.5 text-[13px] text-[#F2F6F9] placeholder-[#6B7D92] focus:border-[#438BEF] focus:outline-none"
-          />
-          <button
-            type="submit"
-            disabled={!input.trim() || loading}
-            aria-label="Send question"
-            className="inline-flex h-[42px] w-[42px] shrink-0 items-center justify-center rounded-[8px] bg-[#438BEF] text-white transition-colors hover:bg-[#438BEF]/90 disabled:opacity-45"
-          >
-            <ArrowUp className="h-4 w-4" />
-          </button>
         </div>
-      </form>
-    </div>
+
+        {/* Bottom Composer */}
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            submitQuestion(input);
+          }}
+          className="border-t border-[#F2F6F9]/[0.08] bg-[#0E1319]/90 p-3.5"
+        >
+          <div className="mx-auto flex max-w-4xl items-end gap-2">
+            <textarea
+              rows={1}
+              value={input}
+              onChange={(e) => setInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && !e.shiftKey) {
+                  e.preventDefault();
+                  submitQuestion(input);
+                }
+              }}
+              placeholder={
+                selectedDataset
+                  ? `Ask a question about ${selectedDataset}... (Enter to send)`
+                  : "Ask a natural-language question... (Enter to send)"
+              }
+              className="max-h-32 min-h-[42px] flex-1 resize-none rounded-[8px] border border-[#F2F6F9]/12 bg-[#151A21] px-3.5 py-2.5 text-[13px] text-[#F2F6F9] placeholder-[#6B7D92] focus:border-[#438BEF] focus:outline-none"
+            />
+            <button
+              type="submit"
+              disabled={!input.trim() || loading}
+              aria-label="Send question"
+              className="inline-flex h-[42px] w-[42px] shrink-0 items-center justify-center rounded-[8px] bg-[#438BEF] text-white transition-colors hover:bg-[#438BEF]/90 disabled:opacity-45"
+            >
+              <ArrowUp className="h-4 w-4" />
+            </button>
+          </div>
+        </form>
+      </div>
     </div >
   );
 }

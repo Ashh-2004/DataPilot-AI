@@ -52,14 +52,19 @@ class AnalyzerAgent:
             "dataset_cleaning_preview",
             "dataset_profile",
             "formatting_check",
+            "conversational",
+            "visualization_advice",
+            "anomaly_explanation",
+            "ml_recommendations",
+            "out_of_scope",
         ) and state.get("answer"):
             return {
                 "answer": state["answer"],
                 "insight": state["answer"],
-                "key_insights": [],
+                "key_insights": state.get("key_insights", []) or plan.get("key_insights", []),
                 "limitations": [],
                 "recommendations": [],
-                "follow_up_questions": [],
+                "follow_up_questions": state.get("follow_up_questions", []) or plan.get("follow_up_questions", []),
                 "sql_explanation": None,
                 "ambiguity_warnings": state.get("ambiguity_warnings", []),
                 "chart": None,
@@ -115,7 +120,10 @@ class AnalyzerAgent:
                 "anomaly_result": {},
             }
         results_df = pd.DataFrame(results)
-        anomaly_result = self.anomaly_detector.detect(results_df)
+        if plan.get("intent") in ("table_preview", "dataset_overview", "conversational", "visualization_advice"):
+            anomaly_result = self.anomaly_detector._empty_result()
+        else:
+            anomaly_result = self.anomaly_detector.detect(results_df)
         if anomaly_result["has_anomaly"]:
             if anomaly_result.get("affected_metric") and not results_df.empty:
                 try:
@@ -632,9 +640,16 @@ class AnalyzerAgent:
             domain = domain_info.get("domain", table_name.replace("_", " ").title())
             purpose = domain_info.get("reason", "General exploratory data analysis, statistical profiling, and pattern discovery.")
 
-            demographics = [c for c in column_names if any(k in c.lower() for k in ("age", "sex", "gender", "unit", "location", "country", "region", "state", "city"))]
-            metrics_cols = [c for c in column_names if any(k in c.lower() for k in ("price", "amount", "cost", "revenue", "salary", "total", "score", "count", "value", "quantity"))]
-            dates_cols = [c for c in column_names if any(k in c.lower() for k in ("date", "time", "year", "month", "created", "updated", "joined"))]
+            def _col_tokens(name: str) -> set[str]:
+                return set(re.split(r"[^a-z0-9]+", name.lower())) - {""}
+
+            _demo_tokens = {"age", "sex", "gender", "unit", "location", "country", "region", "state", "city", "artist", "author", "customer", "user", "employee", "patient"}
+            _metric_tokens = {"price", "amount", "cost", "revenue", "salary", "total", "score", "count", "value", "quantity", "gross", "shows", "sales", "profit", "rate", "budget"}
+            _date_tokens = {"date", "time", "year", "years", "month", "created", "updated", "joined", "timestamp"}
+
+            demographics = [c for c in column_names if _col_tokens(c) & _demo_tokens]
+            metrics_cols = [c for c in column_names if c not in demographics and (_col_tokens(c) & _metric_tokens)]
+            dates_cols = [c for c in column_names if c not in demographics and c not in metrics_cols and (_col_tokens(c) & _date_tokens)]
             other_cols = [c for c in column_names if c not in demographics + metrics_cols + dates_cols]
 
             col_cats: list[str] = []
@@ -780,8 +795,18 @@ class AnalyzerAgent:
         if anomaly_result.get("has_anomaly"):
             anom_cnt = anomaly_result.get("anomaly_count", 0)
             anom_cols = ", ".join(anomaly_result.get("anomaly_columns", [])[:3]) or "numeric metrics"
-            insights.append(f"Detected {anom_cnt} statistical outlier(s) driven by {anom_cols}.")
-            recommendations.append(f"Investigate the {anom_cnt} flagged outlier(s) in {anom_cols} for data quality or operational spikes.")
+            flagged_recs = anomaly_result.get("flagged_records", [])
+            if flagged_recs:
+                sample_ids = ", ".join(str(r.get("record_id")) for r in flagged_recs[:3])
+                sample_cats = ", ".join(sorted({str(r.get("anomaly_category")) for r in flagged_recs}))
+                insights.append(
+                    f"Flagged {anom_cnt} record(s) ({sample_ids}) across {anom_cols} "
+                    f"[{sample_cats}]; statistical isolation does not automatically imply an error."
+                )
+                recommendations.append(flagged_recs[0].get("recommended_action") or f"Review flagged records ({sample_ids}).")
+            else:
+                insights.append(f"Flagged {anom_cnt} statistical outlier(s) in {anom_cols} (requires domain review).")
+                recommendations.append(f"Investigate the {anom_cnt} flagged record(s) in {anom_cols} for business-rule violations or operational spikes.")
 
         cat_col = next((c for c in columns if c not in numeric_summary), None)
         if cat_col and numeric_summary:

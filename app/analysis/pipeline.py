@@ -249,7 +249,9 @@ class AutoAnalysisPipeline:
         raw_table = f"{table_name}__raw"
         lock_ctx = self.duckdb_tool._lock if (self.duckdb_tool is not None and hasattr(self.duckdb_tool, "_lock")) else nullcontext()
         with lock_ctx:
-            with duckdb.connect(self.duckdb_path) as conn:
+            from app.mcp.duckdb_tool import duckdb_connection
+
+            with duckdb_connection(self.duckdb_path) as conn:
                 conn.begin()
                 try:
                     conn.register("df_raw_temp", df_raw)

@@ -48,7 +48,9 @@ class AutomationService:
 
     def _ensure_tables(self) -> None:
         with self._lock:
-            with duckdb.connect(self.database_path) as conn:
+            from app.mcp.duckdb_tool import duckdb_connection
+
+        with duckdb_connection(self.database_path) as conn:
                 conn.execute("""
                     CREATE TABLE IF NOT EXISTS _kpi_monitors (
                         rule_id VARCHAR PRIMARY KEY,
@@ -112,7 +114,9 @@ class AutomationService:
         rule_id = str(rule.get("rule_id") or uuid.uuid4().hex)
         now = datetime.now(timezone.utc).isoformat()
         with self._lock:
-            with duckdb.connect(self.database_path) as conn:
+            from app.mcp.duckdb_tool import duckdb_connection
+
+        with duckdb_connection(self.database_path) as conn:
                 conn.execute(
                     """
                     INSERT OR REPLACE INTO _kpi_monitors (
@@ -147,7 +151,9 @@ class AutomationService:
         self._ensure_tables()
         cols = ["rule_id", "table_name", "metric", "operator", "threshold", "pct_change_threshold", "date_col", "enabled", "created_at"]
         with self._lock:
-            with duckdb.connect(self.database_path) as conn:
+            from app.mcp.duckdb_tool import duckdb_connection
+
+        with duckdb_connection(self.database_path) as conn:
                 rows = conn.execute(f"SELECT {', '.join(cols)} FROM _kpi_monitors ORDER BY created_at DESC").fetchall()
         return [dict(zip(cols, r)) for r in rows]
 
@@ -276,7 +282,9 @@ class AutomationService:
             )
 
         with self._lock:
-            with duckdb.connect(self.database_path) as conn:
+            from app.mcp.duckdb_tool import duckdb_connection
+
+        with duckdb_connection(self.database_path) as conn:
                 conn.execute(
                     """
                     INSERT OR REPLACE INTO _investigation_reports (
@@ -385,7 +393,9 @@ class AutomationService:
         self._ensure_tables()
         cols = ["investigation_id", "table_name", "metric", "trigger_reason", "severity", "executive_summary", "report", "notification_status", "created_at"]
         with self._lock:
-            with duckdb.connect(self.database_path) as conn:
+            from app.mcp.duckdb_tool import duckdb_connection
+
+        with duckdb_connection(self.database_path) as conn:
                 rows = conn.execute(
                     f"SELECT {', '.join(cols)} FROM _investigation_reports ORDER BY created_at DESC LIMIT ?",
                     [int(limit)],
@@ -417,7 +427,9 @@ class AutomationService:
         next_run = req.get("next_run_at") or _next_run_iso(freq, now_dt)
 
         with self._lock:
-            with duckdb.connect(self.database_path) as conn:
+            from app.mcp.duckdb_tool import duckdb_connection
+
+        with duckdb_connection(self.database_path) as conn:
                 conn.execute(
                     """
                     INSERT OR REPLACE INTO _scheduled_reports (
@@ -443,7 +455,9 @@ class AutomationService:
         self._ensure_tables()
         cols = ["schedule_id", "table_name", "frequency", "date_col", "value_col", "recipient", "enabled", "next_run_at", "last_run_at", "created_at"]
         with self._lock:
-            with duckdb.connect(self.database_path) as conn:
+            from app.mcp.duckdb_tool import duckdb_connection
+
+        with duckdb_connection(self.database_path) as conn:
                 row = conn.execute(
                     f"SELECT {', '.join(cols)} FROM _scheduled_reports WHERE schedule_id = ?",
                     [schedule_id],
@@ -454,7 +468,9 @@ class AutomationService:
         self._ensure_tables()
         cols = ["schedule_id", "table_name", "frequency", "date_col", "value_col", "recipient", "enabled", "next_run_at", "last_run_at", "created_at"]
         with self._lock:
-            with duckdb.connect(self.database_path) as conn:
+            from app.mcp.duckdb_tool import duckdb_connection
+
+        with duckdb_connection(self.database_path) as conn:
                 rows = conn.execute(f"SELECT {', '.join(cols)} FROM _scheduled_reports ORDER BY created_at DESC").fetchall()
         return [dict(zip(cols, r)) for r in rows]
 
@@ -545,7 +561,9 @@ class AutomationService:
 
         next_run = _next_run_iso(sched["frequency"], now_dt)
         with self._lock:
-            with duckdb.connect(self.database_path) as conn:
+            from app.mcp.duckdb_tool import duckdb_connection
+
+        with duckdb_connection(self.database_path) as conn:
                 conn.execute(
                     """
                     INSERT INTO _scheduled_report_runs (
@@ -601,7 +619,9 @@ class AutomationService:
         query += " ORDER BY executed_at DESC LIMIT ?"
         params.append(int(limit))
         with self._lock:
-            with duckdb.connect(self.database_path) as conn:
+            from app.mcp.duckdb_tool import duckdb_connection
+
+        with duckdb_connection(self.database_path) as conn:
                 rows = conn.execute(query, params).fetchall()
         out = []
         for r in rows:

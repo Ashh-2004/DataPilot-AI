@@ -99,7 +99,9 @@ def build_schema_profile(database_path: str, table_name: str) -> dict[str, Any]:
     Each column profile has: name, type, null_pct, distinct_count, min, max,
     mean, median, std, p25, p75, sample_values, top_5, is_candidate_id, is_constant.
     """
-    with duckdb.connect(database_path) as conn:
+    from app.mcp.duckdb_tool import duckdb_connection
+
+    with duckdb_connection(database_path) as conn:
         row_count = conn.execute(f'SELECT COUNT(*) FROM "{table_name}"').fetchone()[0]
         col_info = conn.execute(f'DESCRIBE "{table_name}"').fetchall()
         batched_stats = _batch_column_stats(conn, table_name, col_info, row_count)
@@ -140,6 +142,34 @@ def build_schema_profile(database_path: str, table_name: str) -> dict[str, Any]:
     }
 
 
+def classify_column_role(
+    col_name: str,
+    col_type: str,
+    is_candidate_id: bool = False,
+) -> str:
+    """Classify a column into identifier, numerical_measure, datetime, or categorical_dimension."""
+    col_lower = str(col_name).lower().strip()
+    upper_type = str(col_type).upper()
+    is_id_name = (
+        col_lower == "id"
+        or col_lower.endswith(("_id", "_key", "_code"))
+        or col_lower in {"orderid", "customerid", "productid", "userid", "recordid", "transactionid"}
+    )
+    is_numeric = any(
+        t in upper_type
+        for t in ("INT", "DOUBLE", "FLOAT", "DECIMAL", "NUMERIC", "BIGINT", "SMALLINT", "TINYINT", "HUGEINT", "REAL")
+    )
+    is_date = any(t in upper_type for t in ("DATE", "TIMESTAMP", "TIME"))
+
+    if is_id_name or (is_candidate_id and not is_numeric and not is_date):
+        return "identifier"
+    if is_date:
+        return "datetime"
+    if is_numeric:
+        return "numerical_measure"
+    return "categorical_dimension"
+
+
 def profile_to_prompt_text(profile: dict[str, Any]) -> str:
     """Render a schema profile as compact text for injection into LLM prompts."""
     from app.services.agent_security import sanitize_untrusted_data
@@ -147,7 +177,10 @@ def profile_to_prompt_text(profile: dict[str, Any]) -> str:
     lines: list[str] = []
     lines.append(f"Table: {profile['table_name']} ({profile['row_count']} rows)")
     for col in profile["columns"]:
-        parts = [f"  {col['name']} ({col['type']})"]
+        role = col.get("semantic_role") or classify_column_role(
+            col["name"], col["type"], bool(col.get("is_candidate_id"))
+        )
+        parts = [f"  {col['name']} ({col['type']}, {role})"]
         parts.append(f"null={col['null_pct']:.0f}%")
         parts.append(f"distinct={col['distinct_count']}")
         if col.get("min") is not None:
@@ -168,7 +201,9 @@ def profile_to_prompt_text(profile: dict[str, Any]) -> str:
 
 def all_tables_prompt_text(database_path: str, exclude_raw: bool = True) -> str:
     """Build prompt text covering all user tables in the database."""
-    with duckdb.connect(database_path) as conn:
+    from app.mcp.duckdb_tool import duckdb_connection
+
+    with duckdb_connection(database_path) as conn:
         tables = [row[0] for row in conn.execute("SHOW TABLES").fetchall()]
 
     if not tables:
@@ -268,6 +303,11 @@ def _profile_column(
         except Exception:
             pass
     profile["is_datetime"] = bool(is_date)
+    profile["semantic_role"] = classify_column_role(
+        col_name,
+        "TIMESTAMP" if (is_date and not any(t in upper_type for t in ("DATE", "TIMESTAMP", "TIME"))) else col_type,
+        bool(profile.get("is_candidate_id")),
+    )
     kpi_keywords = ("amount", "revenue", "price", "sales", "total", "cost", "profit", "salary", "qty", "quantity", "score", "rate", "balance")
     profile["is_kpi_candidate"] = bool(
         is_numeric and not is_key_named and (any(k in col_lower for k in kpi_keywords) or not profile["is_primary_key_candidate"])

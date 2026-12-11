@@ -204,3 +204,53 @@ def test_clean_mock_customers_removes_invalid_dates_and_trims_city():
     assert result.cleaned_df.loc[result.cleaned_df["customer_id"] == "c001", "city"].iloc[0] == "mumbai"
     removed = {row["customer_id"]: row["removal_reason"] for row in result.report["removed_rows"]}
     assert removed["c003"] == "Future/invalid created_at"
+
+
+def test_removed_columns_reported_in_clean_and_preview():
+    """Verify removed_columns lists 100% empty columns and their reasons."""
+    from app.services.cleaning import preview_clean_dataset
+
+    df = pd.DataFrame({
+        "id": [1, 2, 3],
+        "name": ["Alice", "Bob", "Carol"],
+        "empty_notes": [None, None, None],
+    })
+
+    result = clean_dataset(df, "test_removed_cols")
+    assert "empty_notes" not in result.cleaned_df.columns
+    removed_cols = result.report["removed_columns"]
+    assert len(removed_cols) == 1
+    assert removed_cols[0]["column"] == "empty_notes"
+    assert "empty" in removed_cols[0]["reason"].lower()
+
+    preview = preview_clean_dataset(df, "test_removed_cols")
+    assert preview["columns_before"] == ["id", "name", "empty_notes"]
+    assert preview["columns_after"] == ["id", "name"]
+    assert preview["removed_columns"] == removed_cols
+
+
+def test_download_cleaned_dataset_endpoint(tmp_path, monkeypatch):
+    """Verify GET /datasets/{name}/download returns the cleaned CSV."""
+    import duckdb
+    from fastapi.testclient import TestClient
+    import app.api.main as main_mod
+
+    db_path = str(tmp_path / "test_download.duckdb")
+    monkeypatch.setenv("DUCKDB_PATH", db_path)
+    monkeypatch.setenv("DATAPILOT_API_KEY", "")
+
+    with duckdb.connect(db_path) as conn:
+        conn.execute('CREATE TABLE "sample_orders" (order_id VARCHAR, revenue DOUBLE)')
+        conn.execute("INSERT INTO sample_orders VALUES ('o1', 100.0), ('o2', -20.0), ('o1', 100.0)")
+
+    with TestClient(main_mod.app) as client:
+        clean_res = client.post("/datasets/sample_orders/clean")
+        assert clean_res.status_code == 200
+
+        dl_res = client.get("/datasets/sample_orders/download?format=csv")
+        assert dl_res.status_code == 200
+        assert "text/csv" in dl_res.headers["content-type"]
+        assert "sample_orders_cleaned.csv" in dl_res.headers["content-disposition"]
+        assert "order_id,revenue" in dl_res.text
+        assert "o1,100.0" in dl_res.text
+        assert "o2" not in dl_res.text

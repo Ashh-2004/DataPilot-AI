@@ -212,6 +212,9 @@ export const api = {
       }
     ),
 
+  downloadDatasetCsv: (name: string) =>
+    request<string>(`/datasets/${encodeURIComponent(name)}/download?format=csv`),
+
   // Upload & Preview & Jobs
   previewUpload: (file: File, sheetName?: string) => {
     const form = new FormData();
@@ -299,10 +302,18 @@ export const api = {
     }),
 
   // Query, SQL & History
-  askQuery: (question: string, history: Array<Record<string, string>> = []) =>
+  askQuery: (
+    question: string,
+    history: Array<Record<string, string>> = [],
+    tableName?: string | null
+  ) =>
     request<QueryResponse>("/query", {
       method: "POST",
-      body: JSON.stringify({ question, history: history.slice(-8) }),
+      body: JSON.stringify({
+        question,
+        history: history.slice(-8),
+        ...(tableName ? { table_name: tableName } : {}),
+      }),
     }),
 
   runSql: (sql: string) =>

@@ -17,6 +17,7 @@ from app.mcp.neo4j_tool import Neo4jTool
 from app.services.agent_security import redact_sensitive_error, sanitize_prompt_input, truncate_model_output
 from app.services.sql_guardrails import (
     SQLValidationError,
+    attempt_safe_sql_correction,
     check_join_row_explosion,
     strip_ansi_codes,
     validate_sql,
@@ -83,9 +84,15 @@ class ExecutorAgent:
             "dataset_cleaning_preview",
             "dataset_profile",
             "formatting_check",
+            "conversational",
+            "visualization_advice",
+            "anomaly_explanation",
+            "ml_recommendations",
+            "out_of_scope",
         ):
             msg = (
-                plan.get("schema_message")
+                plan.get("response_message")
+                or plan.get("schema_message")
                 or plan.get("clarification_message")
                 or "Could you please clarify which table you would like to query?"
             )
@@ -114,9 +121,9 @@ class ExecutorAgent:
                 "error": None,
                 "is_aggregated": False,
                 "answer": msg,
-                "key_insights": [],
+                "key_insights": list(plan.get("key_insights", [])),
                 "limitations": [],
-                "follow_up_questions": [],
+                "follow_up_questions": list(plan.get("follow_up_questions", [])),
             }
 
         question = state.get("question", "")
@@ -148,7 +155,9 @@ class ExecutorAgent:
                 last_error = explain_err
                 if attempt < MAX_RETRIES:
                     SQL_RETRY_COUNT.inc()
-                    current_sql = self._generate_sql(question, schema, attempt=attempt + 1, prev_error=explain_err)
+                    current_sql = self._recover_or_regenerate_sql(
+                        question, schema, clean_sql, attempt=attempt + 1, error_msg=explain_err
+                    )
                 continue
 
             # Step 2: Execution with timing & audit logging
@@ -205,7 +214,9 @@ class ExecutorAgent:
                 sql_attempts.append({"attempt": attempt + 1, "sql": clean_sql, "error": last_error})
                 if attempt < MAX_RETRIES:
                     SQL_RETRY_COUNT.inc()
-                    current_sql = self._generate_sql(question, schema, attempt=attempt + 1, prev_error=last_error)
+                    current_sql = self._recover_or_regenerate_sql(
+                        question, schema, clean_sql, attempt=attempt + 1, error_msg=last_error
+                    )
 
         # All retries exhausted: graceful fallback
         SQL_FAILURE_COUNT.inc()
@@ -224,6 +235,26 @@ class ExecutorAgent:
             "limitations": fallback["limitations"],
             "follow_up_questions": fallback["follow_up_questions"],
         }
+
+    def _recover_or_regenerate_sql(
+        self,
+        question: str,
+        schema: str,
+        failed_sql: str,
+        attempt: int,
+        error_msg: str,
+    ) -> str:
+        """Reinspect schema, attempt deterministic AST correction first, and fall back to LLM regeneration."""
+        try:
+            table_schema = self.duckdb_tool.get_table_schema_types(force_refresh=True)
+            corrected = attempt_safe_sql_correction(failed_sql, error_msg, table_schema, question=question)
+            if corrected and corrected.strip() != failed_sql.strip():
+                LOGGER.info("Deterministic AST SQL correction succeeded on attempt %d", attempt)
+                return corrected
+            fresh_schema = self.duckdb_tool.schema_context() or schema
+        except Exception:
+            fresh_schema = schema
+        return self._generate_sql(question, fresh_schema, attempt=attempt, prev_error=error_msg)
 
     def _generate_sql(self, question: str, schema: str, attempt: int, prev_error: str | None) -> str:
         """Generate or fix SQL using Ollama or optional Gemini backend with different retry strategies."""
@@ -273,10 +304,11 @@ class ExecutorAgent:
             "1. Output ONLY the raw SQL query. No markdown backticks, no quotes around the whole block, no conversational text.\n"
             f"2. You MUST ONLY query tables that exist in the database: {tables_str}.\n"
             "3. Dialect: DuckDB only. Quote identifiers with double quotes: \"table_name\".\"column_name\".\n"
-            "4. Relative dates: use DuckDB current_date, date_trunc('month', current_date), INTERVAL '1 month'.\n"
-            "5. Case-insensitivity: Use ILIKE or LOWER() when filtering text if exact case might differ.\n"
-            "6. Single statement only.\n"
-            "7. When querying multiple tables, ALWAYS qualify column names with their table name: \"table\".\"column\" and use explicit JOIN ... ON clauses.\n\n"
+            "4. NEVER use SUM() or AVG() on VARCHAR, DATE, TIMESTAMP, or identifier columns. Use COUNT() or COUNT(DISTINCT ...) for identifiers, and SUM()/AVG() only on numerical_measure columns.\n"
+            "5. Relative dates: use DuckDB current_date, date_trunc('month', current_date), INTERVAL '1 month'.\n"
+            "6. Case-insensitivity: Use ILIKE or LOWER() when filtering text if exact case might differ.\n"
+            "7. Single statement only.\n"
+            "8. When querying multiple tables, ALWAYS qualify column names with their table name: \"table\".\"column\" and use explicit JOIN ... ON clauses.\n\n"
             "SQL Query:"
         )
 

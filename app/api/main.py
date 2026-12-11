@@ -184,10 +184,10 @@ async def lifespan(application: FastAPI):
 def _parse_allowed_origins() -> list[str]:
     raw = os.getenv(
         "DATAPILOT_ALLOWED_ORIGINS",
-        "http://localhost:5173,http://127.0.0.1:5173,http://localhost:3000",
+        "http://localhost:5173,http://127.0.0.1:5173,http://localhost:3001",
     )
     origins = [o.strip() for o in raw.split(",") if o.strip() and o.strip() != "*"]
-    return origins or ["http://localhost:5173", "http://127.0.0.1:5173", "http://localhost:3000"]
+    return origins or ["http://localhost:5173", "http://127.0.0.1:5173", "http://localhost:3001"]
 
 
 app = FastAPI(title="DataPilot AI", version="0.1.0", lifespan=lifespan)
@@ -350,7 +350,9 @@ def _assemble_upload_result(
     unified_report["version"] = version
     try:
         from app.services.versioning import save_version_snapshot
-        with duckdb.connect(duckdb_tool.database_path) as conn:
+        from app.mcp.duckdb_tool import duckdb_connection
+
+        with duckdb_connection(duckdb_tool.database_path) as conn:
             df_clean_snap = conn.execute(f'SELECT * FROM "{table_name}"').fetchdf()
         save_version_snapshot(duckdb_tool.database_path, table_name, version, df_clean_snap)
     except Exception as snap_exc:
@@ -435,7 +437,9 @@ def _process_disk_upload(
             cleaning_result=cleaning_res,
         )
 
-        with duckdb.connect(duckdb_tool.database_path) as conn:
+        from app.mcp.duckdb_tool import duckdb_connection
+
+        with duckdb_connection(duckdb_tool.database_path) as conn:
             rows = conn.execute(f'SELECT COUNT(*) FROM "{table_name}"').fetchone()[0]
 
         ingestion_meta = {

@@ -1,12 +1,13 @@
 """DuckDB MCP tools for uploads, schema inspection, and read-only queries."""
 
+from contextlib import contextmanager
 import json
 import logging
 import re
 import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 import duckdb
 import openpyxl
@@ -33,6 +34,92 @@ from app.services.sql_guardrails import (
 LOGGER = logging.getLogger(__name__)
 _IDENTIFIER = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
+_DB_LOCKS_GUARD = threading.Lock()
+_DB_LOCKS: dict[str, threading.RLock] = {}
+
+
+def get_duckdb_lock(database_path: str) -> threading.RLock:
+    """Return a shared re-entrant lock per DuckDB file path to prevent config-mismatch errors."""
+    key = ":memory:" if database_path == ":memory:" else str(Path(database_path).resolve())
+    with _DB_LOCKS_GUARD:
+        lock = _DB_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _DB_LOCKS[key] = lock
+        return lock
+
+
+@contextmanager
+def duckdb_connection(database_path: str, read_only: bool = False) -> Iterator[duckdb.DuckDBPyConnection]:
+    """Open a DuckDB connection under the shared per-path lock and explicitly close it on exit."""
+    lock = get_duckdb_lock(database_path)
+    lock.acquire()
+    conn: duckdb.DuckDBPyConnection | None = None
+    try:
+        if database_path == ":memory:" or not read_only:
+            conn = duckdb.connect(database_path)
+        else:
+            conn = duckdb.connect(database_path, read_only=True)
+        if read_only:
+            conn.execute("SET enable_external_access=false")
+        yield conn
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        lock.release()
+
+
+class _LockedDuckDBConnection:
+    """Proxy around a DuckDB connection that holds the shared per-path lock until closed/exited."""
+
+    def __init__(self, database_path: str, read_only: bool = False) -> None:
+        self._lock = get_duckdb_lock(database_path)
+        self._lock.acquire()
+        self._released = False
+        try:
+            if database_path == ":memory:" or not read_only:
+                self._conn = duckdb.connect(database_path)
+            else:
+                self._conn = duckdb.connect(database_path, read_only=True)
+            if read_only:
+                self._conn.execute("SET enable_external_access=false")
+        except Exception:
+            self._released = True
+            self._lock.release()
+            raise
+
+    def __enter__(self) -> "_LockedDuckDBConnection":
+        self._conn.__enter__()
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> Any:
+        try:
+            return self._conn.__exit__(exc_type, exc_val, exc_tb)
+        finally:
+            self.close()
+
+    def close(self) -> None:
+        if not self._released:
+            self._released = True
+            try:
+                self._conn.close()
+            except Exception:
+                pass
+            finally:
+                self._lock.release()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._conn, name)
+
 
 def frame_to_serializable_records(frame: pd.DataFrame) -> list[dict[str, Any]]:
     """Convert pandas DataFrame to JSON-serializable list of dicts, converting timestamps and numpy types."""
@@ -57,7 +144,7 @@ class DuckDBTool:
     def __init__(self, database_path: str) -> None:
         Path(database_path).parent.mkdir(parents=True, exist_ok=True)
         self.database_path = database_path
-        self._lock = threading.RLock()
+        self._lock = get_duckdb_lock(database_path)
         self.last_cleaning_report: dict[str, Any] = {}
         self.last_dataset_report: dict[str, Any] = {}
         # Schema profile cache: {table_name: (row_count, profile_text)}
@@ -65,6 +152,8 @@ class DuckDBTool:
         self._schema_profile_cache: dict[str, tuple[int, str]] = {}
         # Column map cache: {table_name: [col_names]} — invalidated on upload/reset
         self._column_map_cache: dict[str, list[str]] | None = None
+        # Schema types cache: {table_name: {col_name: duckdb_type}} — invalidated on upload/reset
+        self._schema_types_cache: dict[str, dict[str, str]] | None = None
         # User tables cache
         self._user_tables_cache: list[str] | None = None
         self._ensure_metadata_tables()
@@ -73,17 +162,12 @@ class DuckDBTool:
     # Connection helpers
     # ------------------------------------------------------------------
 
-    def _connect(self) -> duckdb.DuckDBPyConnection:
-        return duckdb.connect(self.database_path)
+    def _connect(self) -> _LockedDuckDBConnection:
+        return _LockedDuckDBConnection(self.database_path, read_only=False)
 
-    def _connect_read_only(self) -> duckdb.DuckDBPyConnection:
+    def _connect_read_only(self) -> _LockedDuckDBConnection:
         """Open a genuinely read-only DuckDB connection with external access disabled."""
-        if self.database_path == ":memory:":
-            conn = duckdb.connect(":memory:")
-        else:
-            conn = duckdb.connect(self.database_path, read_only=True)
-        conn.execute("SET enable_external_access=false")
-        return conn
+        return _LockedDuckDBConnection(self.database_path, read_only=True)
 
     def _ensure_metadata_tables(self) -> None:
         """Create metadata tables for cleaning reports, column mappings, dataset reports, and relationships if missing."""
@@ -254,6 +338,7 @@ class DuckDBTool:
         with self._lock:
             self._schema_profile_cache.clear()
             self._column_map_cache = None
+            self._schema_types_cache = None
             self._user_tables_cache = None
 
     def _clear_pipeline_cache(self) -> None:
@@ -271,8 +356,9 @@ class DuckDBTool:
 
     def execute_read_only(self, sql: str, timeout_seconds: float | None = None) -> list[dict[str, Any]]:
         """Execute one validated read-only query with timeout enforcement and return JSON-compatible records."""
-        table_cols = self.get_table_columns_map()
-        validated_sql = validate_sql(sql, table_columns=table_cols)
+        table_schema = self.get_table_schema_types()
+        table_cols = {t: list(cols.keys()) for t, cols in table_schema.items()}
+        validated_sql = validate_sql(sql, table_columns=table_cols, table_schema=table_schema)
         timeout = timeout_seconds if timeout_seconds is not None else QUERY_TIMEOUT_SECONDS
         with self._lock:
             with self._connect_read_only() as connection:
@@ -293,9 +379,10 @@ class DuckDBTool:
 
     def explain_query(self, sql: str, timeout_seconds: float | None = None) -> str | None:
         """Run EXPLAIN on a read-only connection to pre-validate SQL. Returns error message or None."""
-        table_cols = self.get_table_columns_map()
+        table_schema = self.get_table_schema_types()
+        table_cols = {t: list(cols.keys()) for t, cols in table_schema.items()}
         try:
-            clean_sql = validate_sql(sql, table_columns=table_cols)
+            clean_sql = validate_sql(sql, table_columns=table_cols, table_schema=table_schema)
         except SQLValidationError as exc:
             return str(exc)
         timeout = timeout_seconds if timeout_seconds is not None else min(QUERY_TIMEOUT_SECONDS, 10)
@@ -375,7 +462,7 @@ class DuckDBTool:
 
         profile = build_schema_profile(self.database_path, table_name)
 
-        with duckdb.connect(self.database_path) as conn:
+        with self._connect() as conn:
             sample_df = conn.execute(f'SELECT * FROM "{table_name}" LIMIT 5').fetchdf()
             sample_rows = frame_to_serializable_records(sample_df)
 
@@ -650,7 +737,7 @@ class DuckDBTool:
 
         profile_parts: list[str] = []
         row_counts: dict[str, int] = {}
-        with duckdb.connect(self.database_path) as conn:
+        with self._connect() as conn:
             for table in target_tables:
                 if table.startswith("_") or table.endswith("__raw"):
                     continue
@@ -679,22 +766,28 @@ class DuckDBTool:
         rel_text = self.relationships_prompt_text(status="confirmed")
         return f"{schema_text}\n\n{rel_text}"
 
-    def get_table_columns_map(self, force_refresh: bool = False) -> dict[str, list[str]]:
-        """Return map of {table_name: [column_names]} for all user tables. Cached in-memory."""
+    def get_table_schema_types(self, force_refresh: bool = False) -> dict[str, dict[str, str]]:
+        """Return map of {table_name: {col_name: duckdb_type}} for all user tables via DESCRIBE."""
         with self._lock:
-            if self._column_map_cache is not None and not force_refresh:
-                return dict(self._column_map_cache)
+            if self._schema_types_cache is not None and not force_refresh:
+                return {t: dict(cols) for t, cols in self._schema_types_cache.items()}
 
-            table_cols: dict[str, list[str]] = {}
+            schema_types: dict[str, dict[str, str]] = {}
             with self._connect() as conn:
                 for tbl in self.list_user_tables(force_refresh=force_refresh):
                     try:
                         cols = conn.execute(f'DESCRIBE "{tbl}"').fetchall()
-                        table_cols[tbl] = [r[0] for r in cols]
+                        schema_types[tbl] = {str(r[0]): str(r[1]) for r in cols}
                     except Exception:
                         pass
-            self._column_map_cache = table_cols
-            return dict(table_cols)
+            self._schema_types_cache = schema_types
+            self._column_map_cache = {t: list(cols.keys()) for t, cols in schema_types.items()}
+            return {t: dict(cols) for t, cols in schema_types.items()}
+
+    def get_table_columns_map(self, force_refresh: bool = False) -> dict[str, list[str]]:
+        """Return map of {table_name: [column_names]} for all user tables. Cached in-memory."""
+        schema_types = self.get_table_schema_types(force_refresh=force_refresh)
+        return {t: list(cols.keys()) for t, cols in schema_types.items()}
 
     def get_table_row_counts(self, tables: list[str] | None = None) -> dict[str, int]:
         """Return row counts for specified user tables."""
@@ -739,7 +832,7 @@ class DuckDBTool:
         """Return bounded metadata and a sample for conversational dataset walkthroughs."""
         tables = self.list_user_tables()
         overview: dict[str, Any] = {"tables": []}
-        with duckdb.connect(self.database_path) as connection:
+        with self._connect() as connection:
             for table in tables:
                 try:
                     profile = build_schema_profile(self.database_path, table)
@@ -877,14 +970,14 @@ class DuckDBTool:
         query += " ORDER BY executed_at DESC LIMIT ? OFFSET ?"
         params.extend([int(limit), int(offset)])
 
-        with duckdb.connect(self.database_path) as conn:
+        with self._connect() as conn:
             rows = conn.execute(query, params).fetchall()
         return [self._decode_history_row(r) for r in rows]
 
     def get_analysis_history(self, analysis_id: str) -> dict[str, Any] | None:
         """Retrieve a single analysis history record by analysis_id."""
         self._ensure_metadata_tables()
-        with duckdb.connect(self.database_path) as conn:
+        with self._connect() as conn:
             row = conn.execute(
                 "SELECT analysis_id, table_name, dataset_version, question, generated_sql, "
                 "executed_at, status, error, row_count, columns, result_snapshot, "

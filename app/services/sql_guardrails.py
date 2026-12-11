@@ -76,13 +76,18 @@ class SQLValidationError(ValueError):
 # Public API
 # ---------------------------------------------------------------------------
 
-def validate_sql(sql: str, table_columns: dict[str, list[str]] | None = None) -> str:
+def validate_sql(
+    sql: str,
+    table_columns: dict[str, list[str]] | None = None,
+    table_schema: dict[str, dict[str, str]] | None = None,
+) -> str:
     """Validate and normalise a SQL string for safe read-only execution.
 
     Enforces:
     - SELECT/WITH only, single statement, no DDL/DML/COPY/ATTACH
     - Automatic LIMIT injection / capping
     - Join safety: forbids missing join keys and ambiguous column names when table_columns is provided
+    - Schema-aware validation: column existence, aggregation operand types, and GROUP BY consistency
 
     Returns the cleaned SQL on success.
     Raises SQLValidationError on any violation.
@@ -90,6 +95,9 @@ def validate_sql(sql: str, table_columns: dict[str, list[str]] | None = None) ->
     sql = _strip_markdown(sql)
     if not sql:
         raise SQLValidationError("Empty SQL statement.")
+
+    if table_columns is None and table_schema is not None:
+        table_columns = {tbl: list(cols.keys()) for tbl, cols in table_schema.items()}
 
     # --- Parse with sqlglot (AST-based validation) -------------------------
     try:
@@ -149,6 +157,12 @@ def validate_sql(sql: str, table_columns: dict[str, list[str]] | None = None) ->
     _validate_joins_and_keys(statement)
     if table_columns:
         _validate_ambiguous_columns(statement, table_columns)
+
+    # --- Schema-aware semantic validation ----------------------------------
+    if table_schema:
+        _validate_column_existence(statement, table_schema, cte_names)
+        _validate_aggregations_and_types(statement, table_schema)
+    _validate_group_by(statement)
 
     # --- Ensure a LIMIT exists; add one if missing -------------------------
     cleaned_sql = _ensure_limit(statement)
@@ -277,4 +291,270 @@ def _ensure_limit(statement: exp.Expression) -> str:
         return statement.sql(dialect="duckdb")
 
     return statement.sql(dialect="duckdb") + f" LIMIT {DEFAULT_ROW_LIMIT}"
+
+
+def _is_identifier_col(col_name: str) -> bool:
+    """Return True if column name represents an identifier rather than a numerical measure."""
+    cl = str(col_name).lower().strip()
+    return (
+        cl == "id"
+        or cl.endswith(("_id", "_key", "_code"))
+        or cl in {"orderid", "customerid", "productid", "userid", "recordid", "transactionid"}
+    )
+
+
+def _is_numeric_duckdb_type(duckdb_type: str) -> bool:
+    """Return True if a DuckDB type string is numeric."""
+    up = str(duckdb_type).upper()
+    return any(
+        t in up
+        for t in ("INT", "DOUBLE", "FLOAT", "DECIMAL", "NUMERIC", "BIGINT", "SMALLINT", "TINYINT", "HUGEINT", "REAL")
+    )
+
+
+def _resolve_col_type(
+    col_node: exp.Column,
+    table_schema: dict[str, dict[str, str]],
+    alias_to_table: dict[str, str],
+) -> tuple[str | None, str | None]:
+    """Resolve (actual_col_name, duckdb_type) for a Column AST node against table_schema."""
+    col_name = col_node.name
+    if not col_name:
+        return None, None
+    tbl_ref = col_node.table
+    if tbl_ref:
+        actual_tbl = alias_to_table.get(tbl_ref.lower(), tbl_ref)
+        for tname, cols in table_schema.items():
+            if tname.lower() == actual_tbl.lower():
+                for cname, ctype in cols.items():
+                    if cname.lower() == col_name.lower():
+                        return cname, ctype
+        return None, None
+
+    for tname in alias_to_table.values():
+        for real_tbl, cols in table_schema.items():
+            if real_tbl.lower() == tname.lower():
+                for cname, ctype in cols.items():
+                    if cname.lower() == col_name.lower():
+                        return cname, ctype
+    return None, None
+
+
+def _build_alias_map(statement: exp.Expression, table_schema: dict[str, dict[str, str]]) -> dict[str, str]:
+    """Map table aliases (and table names) in a statement to actual table names."""
+    alias_map: dict[str, str] = {}
+    schema_lower = {k.lower(): k for k in table_schema.keys()}
+    for tbl in statement.find_all(exp.Table):
+        tname = tbl.name
+        if not tname:
+            continue
+        real_name = schema_lower.get(tname.lower(), tname)
+        alias_map[tname.lower()] = real_name
+        if tbl.alias:
+            alias_map[tbl.alias.lower()] = real_name
+    return alias_map
+
+
+def _validate_column_existence(
+    statement: exp.Expression,
+    table_schema: dict[str, dict[str, str]],
+    cte_names: set[str],
+) -> None:
+    """Validate that referenced columns exist in the queried tables when no CTEs obscure them."""
+    if cte_names:
+        return
+
+    alias_map = _build_alias_map(statement, table_schema)
+    if not alias_map:
+        return
+
+    # Only check if all referenced tables exist in table_schema
+    schema_lower = {k.lower(): k for k in table_schema.keys()}
+    referenced_real_tables = [t for t in set(alias_map.values()) if t.lower() in schema_lower]
+    if not referenced_real_tables:
+        return
+
+    # Collect SELECT aliases and subquery aliases
+    select_aliases = {
+        alias.alias_or_name.lower()
+        for alias in statement.find_all(exp.Alias)
+        if alias.alias_or_name
+    }
+
+    for col_node in statement.find_all(exp.Column):
+        col_name = col_node.name
+        if not col_name or col_name == "*":
+            continue
+        if col_name.lower() in select_aliases and not col_node.table:
+            continue
+        # Skip DuckDB date_part keywords like 'month' if parsed as Column
+        if col_node.parent and isinstance(col_node.parent, (exp.DateTrunc, exp.Extract)):
+            continue
+        resolved_col, _ = _resolve_col_type(col_node, table_schema, alias_map)
+        if resolved_col is None:
+            avail = sorted({c for t in referenced_real_tables for c in table_schema.get(t, {}).keys()})
+            raise SQLValidationError(
+                f"Unknown column '{col_name}' in table(s) {', '.join(referenced_real_tables)}. "
+                f"Available columns: {', '.join(avail)}."
+            )
+
+
+def _validate_aggregations_and_types(
+    statement: exp.Expression,
+    table_schema: dict[str, dict[str, str]],
+) -> None:
+    """Reject numeric-only aggregations (SUM, AVG, MEDIAN, STDDEV, VARIANCE) on VARCHAR, DATE, TIMESTAMP, or identifier columns."""
+    alias_map = _build_alias_map(statement, table_schema)
+    numeric_agg_types = (exp.Sum, exp.Avg, exp.Stddev, exp.StddevPop, exp.StddevSamp, exp.Variance, exp.Median)
+    numeric_agg_names = {"sum", "avg", "mean", "median", "stddev", "stddev_samp", "stddev_pop", "variance"}
+
+    for node in statement.walk():
+        agg_name: str | None = None
+        if isinstance(node, numeric_agg_types):
+            agg_name = node.sql_name().upper() if hasattr(node, "sql_name") else type(node).__name__.upper()
+        elif isinstance(node, exp.Anonymous):
+            nm = (getattr(node, "name", "") or "").lower()
+            if nm in numeric_agg_names:
+                agg_name = nm.upper()
+        if not agg_name:
+            continue
+
+        # Check columns inside the aggregate expression (skip window over inner COUNT(*))
+        inner_expr = node.this if hasattr(node, "this") else None
+        if inner_expr is None:
+            continue
+        if any(isinstance(sub, exp.Count) for sub in inner_expr.walk()):
+            continue
+
+        for col_node in inner_expr.find_all(exp.Column):
+            resolved_col, col_type = _resolve_col_type(col_node, table_schema, alias_map)
+            if resolved_col is None or col_type is None:
+                continue
+            if _is_identifier_col(resolved_col):
+                raise SQLValidationError(
+                    f"Invalid aggregation: {agg_name}() cannot be applied to identifier column '{resolved_col}'. "
+                    f'Use COUNT("{resolved_col}") or COUNT(DISTINCT "{resolved_col}") instead.'
+                )
+            if not _is_numeric_duckdb_type(col_type):
+                raise SQLValidationError(
+                    f"Invalid aggregation: {agg_name}() cannot be applied to {col_type} column '{resolved_col}'."
+                )
+
+
+def _validate_group_by(statement: exp.Expression) -> None:
+    """Validate that SELECT queries mixing aggregate functions and non-aggregated columns include GROUP BY."""
+    agg_classes = (exp.Count, exp.Sum, exp.Avg, exp.Min, exp.Max, exp.Stddev, exp.StddevPop, exp.StddevSamp, exp.Variance, exp.Median)
+    for select_node in statement.find_all(exp.Select):
+        has_agg = False
+        has_non_agg_col = False
+        for proj in select_node.expressions:
+            # Unwrap alias
+            expr = proj.this if isinstance(proj, exp.Alias) else proj
+            if isinstance(expr, exp.Window):
+                continue
+            has_proj_agg = any(isinstance(n, agg_classes) for n in expr.walk())
+            if has_proj_agg:
+                has_agg = True
+            else:
+                # Check if projection references any real column outside aggregate/window
+                for col in expr.find_all(exp.Column):
+                    # Ignore window functions nested inside
+                    if col.find_ancestor(exp.Window) is None:
+                        has_non_agg_col = True
+                        break
+        if has_agg and has_non_agg_col and select_node.args.get("group") is None:
+            raise SQLValidationError(
+                "Invalid GROUP BY: SELECT mixes aggregated and non-aggregated columns without a GROUP BY clause."
+            )
+
+
+def attempt_safe_sql_correction(
+    sql: str,
+    error_msg: str,
+    table_schema: dict[str, dict[str, str]],
+    question: str = "",
+) -> str | None:
+    """Attempt a deterministic, schema-aware AST correction when SQL fails validation or DuckDB binder checks.
+
+    Returns corrected SQL if a safe fix is possible without altering user intent, else None.
+    """
+    if not sql or not table_schema:
+        return None
+    try:
+        stmt = sqlglot.parse_one(_strip_markdown(sql), read="duckdb")
+    except Exception:
+        return None
+
+    q_lower = (question or "").lower()
+    alias_map = _build_alias_map(stmt, table_schema)
+    modified = False
+
+    # Identify monetary / measure columns in referenced tables
+    referenced_tables = [t for t in set(alias_map.values()) if t in table_schema]
+    all_numeric_cols: list[str] = []
+    for t in referenced_tables:
+        for cname, ctype in table_schema[t].items():
+            if _is_numeric_duckdb_type(ctype) and not _is_identifier_col(cname):
+                all_numeric_cols.append(cname)
+
+    monetary_keywords = ("total_spent", "total_amount", "revenue", "sales", "amount", "total", "price", "cost", "profit")
+    best_monetary_col = next(
+        (c for kw in monetary_keywords for c in all_numeric_cols if kw in c.lower()),
+        all_numeric_cols[0] if all_numeric_cols else None,
+    )
+
+    wants_revenue = any(k in q_lower for k in ("revenue", "sales", "spent", "amount", "money", "income", "earn", "generat"))
+    wants_distinct = any(k in q_lower for k in ("unique", "distinct"))
+
+    # 1. Fix SUM(identifier/VARCHAR) or AVG(identifier/VARCHAR)
+    for node in list(stmt.find_all((exp.Sum, exp.Avg))):
+        inner = node.this
+        if inner is None:
+            continue
+        cols_in_agg = list(inner.find_all(exp.Column))
+        if len(cols_in_agg) != 1:
+            continue
+        col_node = cols_in_agg[0]
+        resolved_col, col_type = _resolve_col_type(col_node, table_schema, alias_map)
+        if resolved_col is None or col_type is None:
+            continue
+        if _is_identifier_col(resolved_col) or not _is_numeric_duckdb_type(col_type):
+            if wants_revenue and best_monetary_col and isinstance(node, exp.Sum):
+                col_node.set("this", exp.to_identifier(best_monetary_col, quoted=True))
+                modified = True
+            elif _is_identifier_col(resolved_col) and isinstance(node, exp.Sum) and not wants_revenue:
+                count_expr: exp.Expression = (
+                    exp.Distinct(expressions=[col_node.copy()]) if wants_distinct else col_node.copy()
+                )
+                node.replace(exp.Count(this=count_expr))
+                modified = True
+
+    # 2. Fix missing GROUP BY when mixing aggregated and non-aggregated columns
+    agg_classes = (exp.Count, exp.Sum, exp.Avg, exp.Min, exp.Max, exp.Stddev, exp.Variance, exp.Median)
+    for select_node in stmt.find_all(exp.Select):
+        has_agg = False
+        group_cols: list[exp.Expression] = []
+        for proj in select_node.expressions:
+            expr = proj.this if isinstance(proj, exp.Alias) else proj
+            if isinstance(expr, exp.Window):
+                continue
+            if any(isinstance(n, agg_classes) for n in expr.walk()):
+                has_agg = True
+            else:
+                for col in expr.find_all(exp.Column):
+                    if col.find_ancestor(exp.Window) is None:
+                        group_cols.append(col.copy())
+        if has_agg and group_cols and select_node.args.get("group") is None:
+            select_node.set("group", exp.Group(expressions=group_cols))
+            modified = True
+
+    if not modified:
+        return None
+
+    corrected = stmt.sql(dialect="duckdb")
+    try:
+        return validate_sql(corrected, table_schema=table_schema)
+    except SQLValidationError:
+        return None
+
 

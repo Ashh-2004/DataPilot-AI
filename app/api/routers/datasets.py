@@ -11,7 +11,7 @@ from typing import Any
 import pandas as pd
 from fastapi import APIRouter, BackgroundTasks, Body, Depends, File, Form, HTTPException, Request, UploadFile
 from fastapi.encoders import jsonable_encoder
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, Response
 from pydantic import BaseModel
 
 from app.api.auth import require_admin_auth, require_api_auth
@@ -119,6 +119,9 @@ async def upload_preview(
         },
         "raw_shape": [int(ingestion_res.df.shape[0]), int(ingestion_res.df.shape[1])],
         "clean_shape": [int(cleaning_res.cleaned_df.shape[0]), int(cleaning_res.cleaned_df.shape[1])],
+        "raw_columns": [str(c) for c in ingestion_res.df.columns],
+        "clean_columns": [str(c) for c in cleaning_res.cleaned_df.columns],
+        "removed_columns": cleaning_res.report.get("removed_columns", []),
         "raw_sample": frame_to_serializable_records(ingestion_res.df.head(5)),
         "clean_sample": frame_to_serializable_records(cleaning_res.cleaned_df.head(5)),
         "cleaning": cleaning_res.report,
@@ -533,6 +536,46 @@ class CleanOptionsRequest(BaseModel):
     normalize_casing: bool = True
     impute_nulls: bool = False
     flag_negatives: bool = True
+    recover_math: bool = True
+    fix_math_inconsistencies: bool = False
+    drop_math_inconsistencies: bool = False
+    missing_categorical_strategy: str = "keep_null"
+    missing_numeric_strategy: str | None = None
+
+
+@router.get("/datasets/{name}/download", dependencies=[Depends(require_api_auth)])
+def download_dataset_endpoint(
+    name: str,
+    request: Request,
+    format: str = "csv",
+) -> Response:
+    """Download the current (cleaned) dataset table as CSV or JSON."""
+    tool = request.app.state.datapilot.duckdb_tool
+    if name not in tool.list_user_tables(force_refresh=True):
+        raise HTTPException(status_code=404, detail=f"Table '{name}' not found.")
+
+    fmt = (format or "csv").strip().lower()
+    if fmt not in {"csv", "json"}:
+        raise HTTPException(status_code=400, detail="Unsupported download format. Use 'csv' or 'json'.")
+
+    with tool._lock:
+        with tool._connect_read_only() as conn:
+            df = conn.execute(f'SELECT * FROM "{name}"').fetchdf()
+
+    if fmt == "json":
+        content = df.to_json(orient="records", date_format="iso")
+        return Response(
+            content=content,
+            media_type="application/json; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="{name}_cleaned.json"'},
+        )
+
+    csv_content = df.to_csv(index=False)
+    return Response(
+        content=csv_content,
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{name}_cleaned.csv"'},
+    )
 
 
 @router.post("/datasets/{name}/clean/preview", dependencies=[Depends(require_api_auth)])
@@ -663,6 +706,7 @@ def apply_clean_dataset_endpoint(
         "rows_after": int(len(cleaned_df)),
         "columns_before": [str(c) for c in df_raw.columns],
         "columns_after": [str(c) for c in cleaned_df.columns],
+        "removed_columns": cleaning_res.report.get("removed_columns", []),
         "raw_score": raw_score,
         "clean_score": clean_score,
         "transformations": cleaning_res.report.get("audit_trail", []),

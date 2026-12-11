@@ -108,6 +108,7 @@ class CustomerSegmenter:
             "features_used": cols,
             "n_clusters": int(best_k),
             "silhouette_score": round(best_score, 4),
+            "cluster_sizes": {str(p["segment_id"]): p["size"] for p in profiles},
             "cluster_profiles": profiles,
             "assumptions": [
                 "Features imputed (median) and standardized (z-score) prior to Euclidean KMeans clustering.",

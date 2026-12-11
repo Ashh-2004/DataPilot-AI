@@ -64,13 +64,30 @@ def clean_dataset(
     drop_missing_critical = bool(opts.get("drop_missing_critical", True))
     impute_nulls = bool(opts.get("impute_nulls", False))
     flag_negatives = bool(opts.get("flag_negatives", True))
+    recover_math = bool(opts.get("recover_math", True))
+    fix_math_inconsistencies = bool(opts.get("fix_math_inconsistencies", False))
+    drop_math_inconsistencies = bool(opts.get("drop_math_inconsistencies", False))
+    missing_categorical_strategy = str(opts.get("missing_categorical_strategy", "keep_null")).lower()
+    if missing_categorical_strategy not in {"keep_null", "fill_unknown", "drop"}:
+        missing_categorical_strategy = "keep_null"
+    missing_numeric_strategy = str(
+        opts.get(
+            "missing_numeric_strategy",
+            "impute_median" if impute_nulls else ("drop_critical" if drop_missing_critical else "keep_null"),
+        )
+    ).lower()
+    if missing_numeric_strategy not in {"drop_critical", "keep_null", "impute_median"}:
+        missing_numeric_strategy = "drop_critical" if drop_missing_critical else "keep_null"
+
     warnings: list[str] = []
     audit_trail: list[dict[str, Any]] = []
     removed_rows_records: list[dict[str, Any]] = []
+    row_removal_breakdown: dict[str, int] = {}
     original_shape = df.shape
     original_columns = list(df.columns)
     nulls_before = {str(k): int(v) for k, v in df.isnull().sum().to_dict().items()}
     nulls_before_total = int(sum(nulls_before.values()))
+    duplicate_rows_before = int(df.duplicated().sum()) if len(df) > 1 else 0
 
     # --- Step 1: Attempt databroom cleaning --------------------------------
     databroom_success = False
@@ -146,6 +163,8 @@ def clean_dataset(
         intermediate_df = intermediate_df.copy()
         intermediate_df.index = df.index
     cleaned_df = pd.DataFrame(index=intermediate_df.index)
+    sparse_cols_dropped: list[str] = []
+    removed_columns: list[dict[str, str]] = []
     for orig_col, clean_col in zip(original_columns, cleaned_col_names):
         # Check if databroom dropped this column
         is_dropped = False
@@ -183,21 +202,51 @@ def clean_dataset(
                 )
                 LOGGER.info("Restored column %s for %s (populated %.1f%%)", orig_col, source_name, pop_rate * 100)
             else:
+                sparse_cols_dropped.append(str(orig_col))
+                reason = (
+                    "Completely empty (0% populated)"
+                    if pop_rate == 0
+                    else f"Sparse column ({pop_rate:.0%} populated, below {MIN_COLUMN_POPULATED_FRACTION:.0%} threshold)"
+                )
+                removed_columns.append({
+                    "column": str(orig_col),
+                    "reason": reason,
+                })
                 LOGGER.info("Dropped sparse column %s for %s (populated %.1f%%)", orig_col, source_name, pop_rate * 100)
 
+    if sparse_cols_dropped:
+        audit_trail.append({
+            "step": "drop_sparse_columns",
+            "action": f"Removed {len(sparse_cols_dropped)} sparse column(s)",
+            "rows_before": len(cleaned_df),
+            "rows_after": len(cleaned_df),
+            "columns_affected": len(sparse_cols_dropped),
+            "detail": ", ".join(sparse_cols_dropped),
+        })
+
     # --- Step 5: Post-clean row & whitespace hygiene -----------------------
-    # Strip whitespace from text columns; convert whitespace-only / null-like strings to None
-    _NULL_TOKENS = {"", "na", "n/a", "null", "none", "nan"}
+    # Strip whitespace from text columns; convert whitespace-only & placeholder strings to None
+    _NULL_TOKENS = {
+        "", "na", "n/a", "null", "none", "nan", "unknown", "error", "err",
+        "missing", "nil", "undefined", "tbd", "?", "-", "--",
+    }
     text_cols_stripped = list(cleaned_df.select_dtypes(include=["object", "string"]).columns)
     ws_cells_changed = 0
+    placeholders_replaced = 0
     ws_cols_changed: list[str] = []
     for col in text_cols_stripped:
         col_changed = 0
         new_vals = []
         for x in cleaned_df[col]:
             if isinstance(x, str):
-                stripped = x.strip()
-                cleaned_val = None if stripped.lower() in _NULL_TOKENS else stripped
+                stripped = re.sub(r"\s+", " ", x.strip())
+                lower_tok = stripped.lower()
+                if lower_tok in _NULL_TOKENS:
+                    cleaned_val = None
+                    if stripped != "":
+                        placeholders_replaced += 1
+                else:
+                    cleaned_val = stripped
                 if cleaned_val != x:
                     col_changed += 1
                 new_vals.append(cleaned_val)
@@ -210,35 +259,55 @@ def clean_dataset(
     if ws_cells_changed > 0:
         audit_trail.append({
             "step": "whitespace_trim",
-            "action": f"Trimmed whitespace & normalized null tokens in {ws_cells_changed} cell(s)",
+            "action": f"Trimmed whitespace & normalized {placeholders_replaced} placeholder(s) in {ws_cells_changed} cell(s)",
             "rows_before": len(cleaned_df),
             "rows_after": len(cleaned_df),
             "columns_affected": len(ws_cols_changed),
             "cells_modified": ws_cells_changed,
+            "placeholders_replaced": placeholders_replaced,
             "detail": ", ".join(ws_cols_changed[:10]),
         })
 
-    # Normalize casing only for known categorical dimensions; names and free text retain their case.
+    # Normalize casing & equivalent labels for categorical dimensions (without destroying meaning)
     casing_cells_changed = 0
     casing_cols_changed: list[str] = []
-    categorical_columns = {"region", "payment_method", "status", "city", "category"}
+    known_lower_categoricals = {"region", "payment_method", "status", "city", "category"}
     if normalize_casing:
         for col in list(cleaned_df.select_dtypes(include=["object", "string"]).columns):
-            if str(col).lower() not in categorical_columns:
+            col_lower = str(col).lower()
+            if _is_identifier_column_name(col_lower) or any(k in col_lower for k in ("date", "time", "timestamp", "created", "updated")):
                 continue
             non_null = [v for v in cleaned_df[col] if isinstance(v, str) and v]
             if not non_null:
                 continue
+            is_known_lower = col_lower in known_lower_categoricals
+            distinct_ratio = len(set(non_null)) / max(1, len(non_null))
+            is_general_categorical = len(set(non_null)) <= 50 and distinct_ratio <= 0.25
+            if not is_known_lower and not is_general_categorical:
+                continue
+
             col_changed = 0
             new_vals = []
-            for x in cleaned_df[col]:
-                if isinstance(x, str):
-                    normalized = x.lower()
-                    if normalized != x:
-                        col_changed += 1
-                    new_vals.append(normalized)
-                else:
-                    new_vals.append(x)
+            if is_known_lower:
+                for x in cleaned_df[col]:
+                    if isinstance(x, str):
+                        normalized = x.lower()
+                        if normalized != x:
+                            col_changed += 1
+                        new_vals.append(normalized)
+                    else:
+                        new_vals.append(x)
+            else:
+                # Canonicalize equivalent labels (e.g. "coffee" / "COFFEE" / "Coffee", "in-store" / "In Store")
+                canonical_map = _build_categorical_canonical_map(non_null)
+                for x in cleaned_df[col]:
+                    if isinstance(x, str):
+                        normalized = canonical_map.get(x, x)
+                        if normalized != x:
+                            col_changed += 1
+                        new_vals.append(normalized)
+                    else:
+                        new_vals.append(x)
             if col_changed > 0:
                 cleaned_df[col] = new_vals
                 casing_cells_changed += col_changed
@@ -246,7 +315,7 @@ def clean_dataset(
         if casing_cells_changed > 0:
             audit_trail.append({
                 "step": "categorical_casing_normalization",
-                "action": f"Normalized casing to lowercase in {casing_cells_changed} cell(s)",
+                "action": f"Standardized categorical labels & casing in {casing_cells_changed} cell(s)",
                 "rows_before": len(cleaned_df),
                 "rows_after": len(cleaned_df),
                 "columns_affected": len(casing_cols_changed),
@@ -268,8 +337,11 @@ def clean_dataset(
         dropped_obj = dropped_slice.astype(object).where(pd.notna(dropped_slice), None)
         row_positions = [i for i, selected in enumerate(mask.to_numpy(dtype=bool)) if selected]
         for row_dict, position in zip(dropped_obj.to_dict(orient="records"), row_positions):
-            if len(removed_rows_records) >= 20:
-                break
+            row_reason = reason[position] if isinstance(reason, list) else reason
+            if row_reason:
+                row_removal_breakdown[row_reason] = row_removal_breakdown.get(row_reason, 0) + 1
+            if len(removed_rows_records) >= 50:
+                continue
             clean_row: dict[str, Any] = {}
             for rk, rv in row_dict.items():
                 if hasattr(rv, "isoformat") and callable(getattr(rv, "isoformat")):
@@ -281,19 +353,20 @@ def clean_dataset(
                         clean_row[str(rk)] = rv
                 else:
                     clean_row[str(rk)] = rv
-            clean_row["removal_reason"] = reason[position] if isinstance(reason, list) else reason
+            clean_row["removal_reason"] = row_reason
             removed_rows_records.append(clean_row)
 
         cleaned_df = cleaned_df.loc[~mask].reset_index(drop=True)
         n_dropped = pre_n - len(cleaned_df)
         if n_dropped > 0:
+            detail_reason = reason if isinstance(reason, str) else f"{step_name} ({n_dropped} rows)"
             audit_trail.append({
                 "step": step_name,
                 "action": action_label,
                 "rows_before": pre_n,
                 "rows_after": len(cleaned_df),
                 "columns_affected": 0,
-                "detail": f"Removed {n_dropped} row(s): {reason}",
+                "detail": f"Removed {n_dropped} row(s): {detail_reason}",
             })
 
     # Drop completely empty rows (all null or whitespace)
@@ -310,6 +383,10 @@ def clean_dataset(
         if cleaned_df[col].dropna().empty:
             cleaned_df.drop(columns=[col], inplace=True)
             empty_cols_dropped.append(col)
+            removed_columns.append({
+                "column": str(col),
+                "reason": "Completely empty (100% missing values)",
+            })
     if empty_cols_dropped:
         audit_trail.append({
             "step": "drop_empty_columns",
@@ -373,7 +450,8 @@ def clean_dataset(
     )
     metric_columns = [
         col for col in cleaned_df.columns
-        if any(k in str(col).lower() for k in _NON_NEGATIVE_KEYWORDS)
+        if not _is_identifier_column_name(str(col).lower())
+        and any(k in str(col).lower() for k in _NON_NEGATIVE_KEYWORDS)
     ]
     numeric_columns_coerced: list[str] = []
     for col in metric_columns:
@@ -385,7 +463,8 @@ def clean_dataset(
                 source_values.astype("string")
                 .str.replace(r"[$€£₹¥,\s]", "", regex=True)
             )
-        cleaned_df[col] = pd.to_numeric(source_values, errors="coerce")
+        coerced = pd.to_numeric(source_values, errors="coerce")
+        cleaned_df[col] = _cast_integer_if_whole(col, coerced)
     if numeric_columns_coerced:
         audit_trail.append({
             "step": "business_metric_coercion",
@@ -395,6 +474,23 @@ def clean_dataset(
             "columns_affected": len(numeric_columns_coerced),
             "detail": ", ".join(numeric_columns_coerced[:10]),
         })
+
+    # --- Step 6b.5: Mathematical relationship recovery & validation --------
+    math_validations: list[dict[str, Any]] = []
+    if len(cleaned_df) > 0:
+        math_validations, math_inconsistent_mask = _detect_and_validate_math_relationships(
+            cleaned_df,
+            recover_math=recover_math,
+            fix_inconsistencies=fix_math_inconsistencies,
+            audit_trail=audit_trail,
+        )
+        if drop_math_inconsistencies and math_inconsistent_mask is not None and math_inconsistent_mask.any():
+            _record_removed(
+                math_inconsistent_mask,
+                "Mathematical inconsistency (total != quantity * unit_price)",
+                "drop_math_inconsistencies",
+                "Removed rows with mathematical inconsistencies",
+            )
 
     if drop_negative_values and len(cleaned_df) > 0 and metric_columns:
         negative_columns_by_row: list[list[str]] = [[] for _ in range(len(cleaned_df))]
@@ -419,13 +515,12 @@ def clean_dataset(
                 "Removed rows with negative business values",
             )
 
-    # --- Step 6c: Missing critical values removal --------------------------
-    if drop_missing_critical and len(cleaned_df) > 0:
-        id_columns = [
-            c for c in cleaned_df.columns
-            if str(c).lower() == "id"
-            or str(c).lower().endswith("_id")
-        ]
+    # --- Step 6c: Missing critical values removal (never drops categoricals by default) ---
+    id_columns = [
+        c for c in cleaned_df.columns
+        if _is_identifier_column_name(str(c).lower())
+    ]
+    if len(cleaned_df) > 0 and missing_numeric_strategy == "drop_critical" and drop_missing_critical:
         critical_cols = id_columns + metric_columns
         if critical_cols:
             missing_values = cleaned_df[critical_cols].isna()
@@ -446,6 +541,54 @@ def clean_dataset(
                     missing_reasons,
                     "drop_missing_critical",
                     f"Removed rows with missing critical values ({', '.join(critical_cols[:5])})",
+                )
+    elif len(cleaned_df) > 0 and drop_missing_critical and id_columns:
+        # Even when keeping missing numerics, drop rows missing primary IDs if drop_missing_critical is True
+        id_missing_mask = cleaned_df[id_columns].isna().any(axis=1)
+        if id_missing_mask.any():
+            _record_removed(
+                id_missing_mask,
+                "Missing identifier",
+                "drop_missing_critical",
+                "Removed rows with missing identifier values",
+            )
+
+    # Configurable missing categorical strategy
+    if len(cleaned_df) > 0:
+        cat_cols = [
+            c for c in cleaned_df.columns
+            if c not in id_columns
+            and c not in metric_columns
+            and c not in date_columns
+            and (pd.api.types.is_object_dtype(cleaned_df[c]) or pd.api.types.is_string_dtype(cleaned_df[c]))
+        ]
+        if missing_categorical_strategy == "fill_unknown" and cat_cols:
+            filled_cat_cells = 0
+            filled_cat_cols: list[str] = []
+            for c in cat_cols:
+                na_cnt = int(cleaned_df[c].isna().sum())
+                if na_cnt > 0:
+                    cleaned_df[c] = cleaned_df[c].fillna("Unknown")
+                    filled_cat_cells += na_cnt
+                    filled_cat_cols.append(str(c))
+            if filled_cat_cells > 0:
+                audit_trail.append({
+                    "step": "fill_unknown_categoricals",
+                    "action": f"Replaced {filled_cat_cells} missing categorical value(s) with 'Unknown'",
+                    "rows_before": len(cleaned_df),
+                    "rows_after": len(cleaned_df),
+                    "columns_affected": len(filled_cat_cols),
+                    "cells_modified": filled_cat_cells,
+                    "detail": ", ".join(filled_cat_cols[:10]),
+                })
+        elif missing_categorical_strategy == "drop" and cat_cols:
+            cat_missing_mask = cleaned_df[cat_cols].isna().any(axis=1)
+            if cat_missing_mask.any():
+                _record_removed(
+                    cat_missing_mask,
+                    "Missing categorical value",
+                    "drop_missing_categoricals",
+                    "Removed rows with missing categorical values",
                 )
 
     # Remove duplicates after validation so the first remaining occurrence is valid.
@@ -508,14 +651,19 @@ def clean_dataset(
     # --- Step 6d: Missing value imputation (when enabled) & negative flagging
     imputed_cells = 0
     imputed_cols: list[str] = []
-    if impute_nulls and len(cleaned_df) > 0:
+    if (impute_nulls or missing_numeric_strategy == "impute_median") and len(cleaned_df) > 0:
         for col in cleaned_df.columns:
+            if col in id_columns:
+                continue
             if pd.api.types.is_numeric_dtype(cleaned_df[col]) and not pd.api.types.is_bool_dtype(cleaned_df[col]):
                 null_cnt = int(cleaned_df[col].isna().sum())
                 if 0 < null_cnt < len(cleaned_df):
                     med = cleaned_df[col].median()
                     if pd.notna(med):
-                        cleaned_df[col] = cleaned_df[col].fillna(med)
+                        if pd.api.types.is_integer_dtype(cleaned_df[col]):
+                            cleaned_df[col] = cleaned_df[col].fillna(int(round(float(med))))
+                        else:
+                            cleaned_df[col] = cleaned_df[col].fillna(med)
                         imputed_cells += null_cnt
                         imputed_cols.append(col)
         if imputed_cells > 0:
@@ -546,6 +694,9 @@ def clean_dataset(
     raw_score, raw_issues = compute_quality_score_and_issues(df)
     clean_score, clean_issues = compute_quality_score_and_issues(cleaned_df)
 
+    invalid_values_before = _count_invalid_values(df, placeholders_replaced=placeholders_replaced)
+    invalid_values_after = _count_invalid_values(cleaned_df, placeholders_replaced=0)
+
     all_issues = raw_issues if raw_issues else clean_issues
     suggestions = list(dict.fromkeys(
         str(iss["suggestion"]) for iss in all_issues if iss.get("suggestion")
@@ -567,15 +718,22 @@ def clean_dataset(
         "rows_before": original_shape[0],
         "rows_after": len(cleaned_df),
         "rows_removed": max(0, original_shape[0] - len(cleaned_df)),
+        "row_removal_breakdown": row_removal_breakdown,
         "columns_before": original_shape[1],
         "columns_after": len(cleaned_df.columns),
         "duplicates_removed": duplicates_removed,
+        "duplicate_rows_before": duplicate_rows_before,
         "empty_rows_removed": empty_rows_removed,
         "empty_columns_dropped": empty_cols_dropped,
+        "removed_columns": removed_columns,
         "nulls_per_column_before": nulls_before,
         "nulls_per_column_after": nulls_after,
         "nulls_before_total": nulls_before_total,
         "nulls_after_total": nulls_after_total,
+        "placeholders_replaced": placeholders_replaced,
+        "invalid_values_before": invalid_values_before,
+        "invalid_values_after": invalid_values_after,
+        "math_validations": math_validations,
         "columns_renamed": renamed_cols,
         "type_conversions": type_conversions,
         "operations": _describe_operations(databroom_success, warnings),
@@ -587,17 +745,21 @@ def clean_dataset(
         "quality_score": clean_score,  # backward compatibility
         "issues": all_issues,
         "clean_issues": clean_issues,
+        "remaining_quality_issues": clean_issues,
         "suggestions": suggestions,
         "raw_vs_clean": {
             "rows_before": original_shape[0],
             "rows_after": len(cleaned_df),
             "rows_removed": max(0, original_shape[0] - len(cleaned_df)),
+            "row_removal_breakdown": row_removal_breakdown,
             "columns_before": original_shape[1],
             "columns_after": len(cleaned_df.columns),
             "columns_dropped": max(0, original_shape[1] - len(cleaned_df.columns)),
             "duplicates_removed": duplicates_removed,
             "nulls_before": nulls_before_total,
             "nulls_after": nulls_after_total,
+            "invalid_values_before": invalid_values_before,
+            "invalid_values_after": invalid_values_after,
             "raw_score": raw_score,
             "clean_score": clean_score,
             "score_delta": clean_score - raw_score,
@@ -637,7 +799,189 @@ _BOOL_MAP = {
     "1": True, "0": False, "t": True, "f": False, "y": True, "n": False,
 }
 
-_CURRENCY_RE = re.compile(r"^[\$€£₹¥]?\s*[\d,]+\.?\d*$")
+_CURRENCY_RE = re.compile(r"^-?[\$€£₹¥]?\s*[\d,]+\.?\d*$")
+
+
+def _is_identifier_column_name(col_lower: str) -> bool:
+    """Return True if column name indicates an identifier that must remain VARCHAR/string."""
+    return (
+        col_lower == "id"
+        or col_lower.endswith(("_id", "_key", "_code"))
+        or col_lower in {"orderid", "customerid", "productid", "userid", "recordid", "transactionid"}
+    )
+
+
+def _cast_integer_if_whole(col: Any, series: pd.Series) -> pd.Series:
+    """Cast a numeric series to nullable Int64 when all finite values are whole integers and column is integer-like."""
+    col_lower = str(col).lower()
+    int_keywords = ("quantity", "qty", "units", "count", "age", "year")
+    non_null = series.dropna()
+    if non_null.empty:
+        return series
+    if any(k in col_lower for k in int_keywords) and (non_null % 1 == 0).all():
+        try:
+            return series.astype("Int64")
+        except Exception:
+            return series
+    return series
+
+
+def _build_categorical_canonical_map(values: list[str]) -> dict[str, str]:
+    """Map case/whitespace/punctuation variants of categorical labels to a canonical label."""
+    groups: dict[str, list[str]] = {}
+    for val in values:
+        key = re.sub(r"[\s_\-]+", " ", val.strip()).lower()
+        groups.setdefault(key, []).append(val)
+
+    mapping: dict[str, str] = {}
+    for _key, variants in groups.items():
+        counts: dict[str, int] = {}
+        for v in variants:
+            counts[v] = counts.get(v, 0) + 1
+
+        def _rank(item: tuple[str, int]) -> tuple[int, int, str]:
+            label, cnt = item
+            is_mixed = 1 if (not label.isupper() and not label.islower()) else 0
+            return (is_mixed, cnt, label)
+
+        best = max(counts.items(), key=_rank)[0]
+        if best.isupper() or best.islower():
+            best = best.title()
+        for v in set(variants):
+            mapping[v] = best
+    return mapping
+
+
+def _detect_and_validate_math_relationships(
+    df: pd.DataFrame,
+    recover_math: bool = True,
+    fix_inconsistencies: bool = False,
+    audit_trail: list[dict[str, Any]] | None = None,
+) -> tuple[list[dict[str, Any]], pd.Series | None]:
+    """Detect multiplicative relationships (total = quantity * unit_price), recover missing values, and validate."""
+    numeric_cols = [
+        c for c in df.columns
+        if not _is_identifier_column_name(str(c).lower())
+        and pd.api.types.is_numeric_dtype(df[c])
+        and not pd.api.types.is_bool_dtype(df[c])
+    ]
+    if len(numeric_cols) < 3:
+        return [], None
+
+    qty_candidates = [c for c in numeric_cols if any(k in str(c).lower() for k in ("quantity", "qty", "units"))]
+    price_candidates = [
+        c for c in numeric_cols
+        if any(k in str(c).lower() for k in ("price_per_unit", "unit_price", "price", "unit_cost", "rate"))
+        and "total" not in str(c).lower()
+    ]
+    total_candidates = [
+        c for c in numeric_cols
+        if any(k in str(c).lower() for k in ("total_spent", "total_amount", "total_price", "total_cost", "total", "revenue", "amount", "sales"))
+        and c not in qty_candidates
+        and c not in price_candidates
+    ]
+
+    if not (qty_candidates and price_candidates and total_candidates):
+        return [], None
+
+    validations: list[dict[str, Any]] = []
+    combined_inconsistent: pd.Series | None = None
+
+    for qty_col in qty_candidates[:1]:
+        for price_col in price_candidates[:1]:
+            for total_col in total_candidates[:1]:
+                q = pd.to_numeric(df[qty_col], errors="coerce")
+                p = pd.to_numeric(df[price_col], errors="coerce")
+                t = pd.to_numeric(df[total_col], errors="coerce")
+
+                both_valid = q.notna() & p.notna() & t.notna() & (q >= 0) & (p >= 0) & (t >= 0)
+                if both_valid.sum() >= 3:
+                    tol = (t[both_valid].abs() * 0.01).clip(lower=0.02)
+                    match_rate = float(((t[both_valid] - (q[both_valid] * p[both_valid])).abs() <= tol).mean())
+                    if match_rate < 0.5:
+                        continue
+
+                recovered_count = 0
+                if recover_math:
+                    m_total = t.isna() & q.notna() & p.notna() & (q >= 0) & (p >= 0)
+                    if m_total.any():
+                        t = t.copy()
+                        t.loc[m_total] = (q.loc[m_total] * p.loc[m_total]).round(2)
+                        df[total_col] = t
+                        recovered_count += int(m_total.sum())
+
+                    m_price = p.isna() & t.notna() & q.notna() & (t >= 0) & (q > 0)
+                    if m_price.any():
+                        p = p.copy()
+                        p.loc[m_price] = (t.loc[m_price] / q.loc[m_price]).round(2)
+                        df[price_col] = p
+                        recovered_count += int(m_price.sum())
+
+                    m_qty = q.isna() & t.notna() & p.notna() & (t >= 0) & (p > 0)
+                    if m_qty.any():
+                        cand = t.loc[m_qty] / p.loc[m_qty]
+                        is_whole = (cand - cand.round()).abs() < 1e-3
+                        q_float = q.astype("float64").copy()
+                        is_int_col = pd.api.types.is_integer_dtype(df[qty_col])
+                        valid_idx = cand[is_whole].index if is_int_col else cand.index
+                        if len(valid_idx) > 0:
+                            q_float.loc[valid_idx] = cand.loc[valid_idx].round(0 if is_int_col else 4)
+                            df[qty_col] = _cast_integer_if_whole(qty_col, q_float)
+                            q = pd.to_numeric(df[qty_col], errors="coerce")
+                            recovered_count += int(len(valid_idx))
+
+                all_three = q.notna() & p.notna() & t.notna()
+                tol_all = (t.abs() * 0.01).clip(lower=0.02)
+                inconsistent_mask = all_three & ((t - (q * p)).abs() > tol_all)
+                inconsistent_before = int(inconsistent_mask.sum())
+
+                if fix_inconsistencies and inconsistent_before > 0:
+                    t_fixed = t.copy()
+                    t_fixed.loc[inconsistent_mask] = (q.loc[inconsistent_mask] * p.loc[inconsistent_mask]).round(2)
+                    df[total_col] = t_fixed
+                    inconsistent_mask = pd.Series(False, index=df.index)
+
+                inconsistent_after = int(inconsistent_mask.sum())
+                validations.append({
+                    "rule": f"{total_col} = {qty_col} * {price_col}",
+                    "values_recovered": recovered_count,
+                    "inconsistencies_before": inconsistent_before,
+                    "inconsistencies_after": inconsistent_after,
+                })
+                if audit_trail is not None and (recovered_count > 0 or inconsistent_before > 0):
+                    audit_trail.append({
+                        "step": "math_relationship_validation",
+                        "action": f"Validated {total_col} = {qty_col} * {price_col} (recovered {recovered_count}, inconsistent {inconsistent_before})",
+                        "rows_before": len(df),
+                        "rows_after": len(df),
+                        "columns_affected": 3,
+                        "cells_modified": recovered_count,
+                        "detail": f"recovered={recovered_count}, inconsistencies_before={inconsistent_before}, inconsistencies_after={inconsistent_after}",
+                    })
+                if inconsistent_mask.any():
+                    combined_inconsistent = (
+                        inconsistent_mask if combined_inconsistent is None else (combined_inconsistent | inconsistent_mask)
+                    )
+
+    return validations, combined_inconsistent
+
+
+def _count_invalid_values(df: pd.DataFrame, placeholders_replaced: int = 0) -> int:
+    """Count invalid dates and negative values in financial/quantity columns, plus replaced placeholders."""
+    count = int(placeholders_replaced)
+    if df.empty:
+        return count
+    for col in df.columns:
+        col_lower = str(col).lower()
+        if any(k in col_lower for k in ("date", "time", "created", "updated", "joined", "timestamp")):
+            s = df[col].dropna()
+            if not s.empty and not pd.api.types.is_datetime64_any_dtype(s):
+                parsed = pd.to_datetime(s.astype(str), errors="coerce", format="mixed")
+                count += int(parsed.isna().sum())
+        if any(k in col_lower for k in FINANCIAL_QTY_KEYWORDS) and not _is_identifier_column_name(col_lower):
+            if pd.api.types.is_numeric_dtype(df[col]) and not pd.api.types.is_bool_dtype(df[col]):
+                count += int((df[col] < 0).sum())
+    return count
 
 
 def _infer_types(df: pd.DataFrame) -> pd.DataFrame:
@@ -651,6 +995,10 @@ def _infer_types_with_audit(df: pd.DataFrame) -> tuple[pd.DataFrame, list[dict[s
     result = df.copy()
     conversions: list[dict[str, str]] = []
     for col in result.columns:
+        col_lower = str(col).lower()
+        if _is_identifier_column_name(col_lower):
+            if pd.api.types.is_object_dtype(result[col]) or pd.api.types.is_string_dtype(result[col]):
+                continue
         if result[col].dtype == object or pd.api.types.is_string_dtype(result[col]):
             non_null = result[col].dropna()
             if non_null.empty:
@@ -684,7 +1032,8 @@ def _infer_types_with_audit(df: pd.DataFrame) -> tuple[pd.DataFrame, list[dict[s
                     result[col].astype(str)
                     .str.replace(r"[\$€£₹¥,\s]", "", regex=True)
                 )
-                result[col] = pd.to_numeric(cleaned_numeric, errors="coerce")
+                coerced = pd.to_numeric(cleaned_numeric, errors="coerce")
+                result[col] = _cast_integer_if_whole(col, coerced)
                 conversions.append({"column": str(col), "from_type": orig_dtype, "to_type": str(result[col].dtype)})
                 continue
     return result, conversions
@@ -1000,6 +1349,7 @@ def preview_clean_dataset(
         "rows_after": int(len(result.cleaned_df)),
         "columns_before": [str(c) for c in df.columns],
         "columns_after": [str(c) for c in result.cleaned_df.columns],
+        "removed_columns": result.report.get("removed_columns", []),
         "column_mapping": result.column_mapping,
         "transformations": result.report.get("audit_trail", []),
         "removed_rows": result.report.get("removed_rows", []),
